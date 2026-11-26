@@ -401,15 +401,17 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: TD12
   - Files: `pom.xml`, `application.yml`, `summary/OllamaLlmClient.java`, `summary/OllamaLlmClientTest.java`, `docs/decisions.md`
 
-- [ ] **TD14 [security]: Block internal addresses after DNS resolution and on redirects** (M)
+- [~] **TD14 [security]: Block internal addresses after DNS resolution, on redirects and on rebinding** (L)
   - Why: review 2026-11-26, finding 1. `UrlValidator` checks only how the host is written, so `169.254.169.254.nip.io` passes, and yt-dlp follows redirects to internal hosts. Some internal ranges are not blocked (`0.0.0.0/8`, `198.18.0.0/15`, multicast, `240.0.0.0/4`).
+  - Type: technical task with the Tester (owner, 2026-11-26): Architect, Developer, Tester, both reviewers; no Analyst, no Gherkin.
   - Acceptance:
-    - A link whose host resolves to a loopback, private, link-local, CGNAT or other non-public address is refused with the existing "unsupported link" message before yt-dlp runs. Every resolved address is checked.
-    - A redirect from a public URL to an internal address does not reach the internal host (the Architect chooses how: yt-dlp options, a filtering proxy or a pre-resolved check).
-    - The blocked ranges are listed in `docs/decisions.md`. Existing valid links keep working.
-  - Verify: `./mvnw verify` (unit tests per range and for DNS names; functional test for a redirect to 127.0.0.1).
-  - Depends on: T8
-  - Files: `media/UrlValidator.java`, `media/YtDlpClient.java`, `docs/decisions.md`, tests
+    - A link whose host resolves to a loopback, private, link-local, CGNAT, multicast, reserved or other non-public IPv4/IPv6 address is refused with the existing "unsupported link" message before yt-dlp runs. Every resolved address is checked.
+    - Every connection yt-dlp makes (metadata, download, redirects, media CDN) is checked against the same ranges at connect time, on the address actually connected to, so a redirect or a DNS answer that changes between check and use (rebinding) never reaches an internal host (owner, 2026-11-26). The Architect chooses the mechanism, for example a filtering proxy inside the bot that yt-dlp must use.
+    - A blocked connection during a job ends it with the existing "unsupported link" message and removes its files; it is not a service outage.
+    - The blocked ranges and the mechanism are recorded in `docs/decisions.md`. Existing valid links (YouTube and the T17 smoke links) keep working.
+  - Verify: `./mvnw verify` (unit tests per range and for DNS names; functional tests by the Tester: a DNS name that resolves to 127.0.0.1, a redirect from a public stub to 127.0.0.1, an answer that changes between check and use); manual: one real YouTube link through the bot.
+  - Depends on: T8, TD5
+  - Files: `media/UrlValidator.java`, `media/YtDlpClient.java`, a new connect-time guard (e.g. `media/EgressProxy`), `config/*`, `docs/decisions.md`, `docs/host-setup.md`, tests
 
 - [ ] **TD15 [security]: No user links in yt-dlp error logs** (S)
   - Why: review 2026-11-26, finding 2. `YtDlpClient` logs up to 2000 characters of yt-dlp stderr at WARN, which usually contains the URL. The rest of the code never logs links.
