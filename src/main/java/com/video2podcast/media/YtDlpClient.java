@@ -34,13 +34,26 @@ public class YtDlpClient {
   private static final int LOG_LIMIT = 2000;
   private static final Set<String> COLLECTIONS = Set.of("playlist", "multi_video");
 
+  /**
+   * Formats are chosen before any downloader, so a format whose protocol needs ffmpeg's own network
+   * code (rtmp, rtsp, ftp, ...), which ignores the egress proxy, is never selected.
+   */
+  private static final String PROTOCOLS =
+      "[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']";
+
+  static final String FORMAT =
+      "bestaudio[ext=m4a]" + PROTOCOLS + "/bestaudio" + PROTOCOLS + "/best" + PROTOCOLS;
+
   private final ProcessRunner runner;
   private final UrlValidator validator;
+  private final EgressProxy proxy;
   private final AppProperties.Jobs jobs;
 
-  public YtDlpClient(ProcessRunner runner, UrlValidator validator, AppProperties.Jobs jobs) {
+  public YtDlpClient(
+      ProcessRunner runner, UrlValidator validator, EgressProxy proxy, AppProperties.Jobs jobs) {
     this.runner = runner;
     this.validator = validator;
+    this.proxy = proxy;
     this.jobs = jobs;
   }
 
@@ -49,9 +62,9 @@ public class YtDlpClient {
    *     TIMEOUT
    */
   public VideoMetadata fetchMetadata(String url) {
-    validator.validate(url);
+    validator.validateResolved(url);
     ProcessResult result =
-        runner.run(
+        runProxied(
             List.of(
                 "yt-dlp",
                 "--no-playlist",
@@ -60,10 +73,10 @@ public class YtDlpClient {
                 "--no-warnings",
                 "--skip-download",
                 "--print",
-                PRINT_FIELDS,
-                "--",
-                url),
-            jobs.metadataTimeout());
+                PRINT_FIELDS),
+            url,
+            jobs.metadataTimeout(),
+            null);
     requireSuccess(result);
     return parse(result.stdout());
   }
@@ -74,7 +87,7 @@ public class YtDlpClient {
    * @throws JobFailure as for {@link #fetchMetadata}
    */
   public Path downloadAudio(String url, Path jobDir) {
-    validator.validate(url);
+    validator.validateResolved(url);
     if (!Files.isDirectory(jobDir)) {
       throw JobFailure.of(JobFailure.Kind.FAILED);
     }
@@ -88,7 +101,7 @@ public class YtDlpClient {
     // yt-dlp reads % in -o as a template marker, and the work directory is configurable.
     String template = jobDir.toString().replace("%", "%%") + "/source.%(ext)s";
     ProcessResult result =
-        runner.run(
+        runProxied(
             List.of(
                 "yt-dlp",
                 "--no-playlist",
@@ -96,18 +109,69 @@ public class YtDlpClient {
                 "1",
                 "--no-warnings",
                 "-f",
-                "bestaudio[ext=m4a]/bestaudio/best",
+                FORMAT,
+                "--match-filter",
+                "!is_live",
                 "-o",
-                template,
-                "--",
-                url),
-            jobs.downloadTimeout());
+                template),
+            url,
+            jobs.downloadTimeout(),
+            jobDir);
     requireSuccess(result);
     List<Path> sources = sourceFiles(jobDir, false);
     if (sources.size() != 1) {
       throw JobFailure.of(JobFailure.Kind.FAILED);
     }
     return sources.get(0);
+  }
+
+  /**
+   * Runs yt-dlp with every connection going through the egress proxy. A block recorded by the proxy
+   * wins over the exit code and over a runner failure: the call ends with {@code UNSUPPORTED} and
+   * the downloaded files (when {@code jobDir} is given) are removed. Without a running proxy yt-dlp
+   * is never started.
+   */
+  private ProcessResult runProxied(
+      List<String> options, String url, Duration timeout, Path jobDir) {
+    EgressProxy.Lease lease;
+    try {
+      lease = proxy.open();
+    } catch (IllegalStateException e) {
+      throw JobFailure.of(JobFailure.Kind.FAILED, e);
+    }
+    try (lease) {
+      List<String> args = new ArrayList<>(options);
+      args.addAll(List.of("--downloader", "native", "--hls-prefer-native"));
+      args.addAll(List.of("--proxy", lease.proxyUrl(), "--", url));
+      ProcessResult result;
+      try {
+        result = runner.run(args, timeout);
+      } catch (JobFailure failure) {
+        if (lease.blocked()) {
+          throw blocked(jobDir, failure);
+        }
+        throw failure;
+      }
+      if (lease.blocked()) {
+        throw blocked(jobDir, null);
+      }
+      return result;
+    }
+  }
+
+  private static JobFailure blocked(Path jobDir, JobFailure cause) {
+    if (jobDir != null) {
+      try {
+        for (Path file : sourceFiles(jobDir, true)) {
+          Files.deleteIfExists(file);
+        }
+      } catch (IOException | JobFailure e) {
+        LOG.warn("Could not remove the files of a blocked download", e);
+      }
+    }
+    return cause == null
+        ? JobFailure.of(JobFailure.Kind.UNSUPPORTED)
+        : JobFailure.of(JobFailure.Kind.UNSUPPORTED, cause);
   }
 
   private void requireSuccess(ProcessResult result) {

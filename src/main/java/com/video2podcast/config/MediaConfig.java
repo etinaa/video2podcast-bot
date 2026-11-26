@@ -2,8 +2,11 @@ package com.video2podcast.config;
 
 import com.video2podcast.media.AudioPreparer;
 import com.video2podcast.media.DefaultProcessRunner;
+import com.video2podcast.media.EgressProxy;
 import com.video2podcast.media.FfmpegRunner;
+import com.video2podcast.media.HostResolver;
 import com.video2podcast.media.ProcessRunner;
+import com.video2podcast.media.UpstreamConnector;
 import com.video2podcast.media.UrlValidator;
 import com.video2podcast.media.YtDlpClient;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -20,13 +23,31 @@ public class MediaConfig {
   }
 
   @Bean
-  UrlValidator urlValidator() {
-    return new UrlValidator();
+  @ConditionalOnMissingBean(HostResolver.class)
+  HostResolver hostResolver() {
+    return HostResolver.system();
   }
 
   @Bean
-  YtDlpClient ytDlpClient(ProcessRunner runner, UrlValidator validator, AppProperties props) {
-    return new YtDlpClient(runner, validator, props.jobs());
+  @ConditionalOnMissingBean(UpstreamConnector.class)
+  UpstreamConnector upstreamConnector() {
+    return UpstreamConnector.direct();
+  }
+
+  @Bean(initMethod = "start", destroyMethod = "close")
+  EgressProxy egressProxy(HostResolver resolver, UpstreamConnector connector) {
+    return new EgressProxy(resolver, connector);
+  }
+
+  @Bean
+  UrlValidator urlValidator(HostResolver resolver) {
+    return new UrlValidator(resolver);
+  }
+
+  @Bean
+  YtDlpClient ytDlpClient(
+      ProcessRunner runner, UrlValidator validator, EgressProxy proxy, AppProperties props) {
+    return new YtDlpClient(runner, validator, proxy, props.jobs());
   }
 
   @Bean

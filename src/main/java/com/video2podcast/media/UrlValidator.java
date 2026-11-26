@@ -9,8 +9,9 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /**
- * Checks a link before any process sees it. Only http(s) links to public hosts pass. No DNS lookup
- * is made: a host name is accepted or rejected by its spelling alone.
+ * Checks a link before any process sees it. Only http(s) links to public hosts pass. {@link
+ * #validate} looks at the spelling alone and makes no DNS lookup; {@link #validateResolved} also
+ * resolves a host name and refuses it when any answer is not public.
  */
 public class UrlValidator {
 
@@ -20,12 +21,58 @@ public class UrlValidator {
       Pattern.compile(
           "(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)");
 
+  private final HostResolver resolver;
+
+  public UrlValidator() {
+    this(HostResolver.system());
+  }
+
+  public UrlValidator(HostResolver resolver) {
+    this.resolver = resolver;
+  }
+
   /**
-   * Returns the URL unchanged when valid.
+   * Returns the URL unchanged when valid. No DNS lookup.
    *
    * @throws JobFailure {@code UNSUPPORTED} otherwise
    */
   public String validate(String url) {
+    host(url);
+    return url;
+  }
+
+  /**
+   * {@link #validate}, then, when the host is a name, resolves it and refuses the link when any
+   * address is not public. A name that does not resolve is not refused here: yt-dlp reports it.
+   *
+   * @throws JobFailure {@code UNSUPPORTED} otherwise
+   */
+  public String validateResolved(String url) {
+    String host = host(url);
+    if (!isLiteral(host)) {
+      InetAddress[] answer;
+      try {
+        answer = resolver.resolve(host);
+      } catch (UnknownHostException e) {
+        return url;
+      }
+      if (answer != null) {
+        for (InetAddress address : answer) {
+          if (!AddressPolicy.isPublic(address)) {
+            throw reject();
+          }
+        }
+      }
+    }
+    return url;
+  }
+
+  private static boolean isLiteral(String host) {
+    return host.startsWith("[") || DIGITS_AND_DOTS.matcher(host).matches();
+  }
+
+  /** The normalized host of a valid link. */
+  private static String host(String url) {
     if (url == null || url.isBlank() || url.length() > MAX_LENGTH || hasForbiddenChar(url)) {
       throw reject();
     }
@@ -44,18 +91,23 @@ public class UrlValidator {
         || isForbiddenHost(host)) {
       throw reject();
     }
-    return url;
+    return normalize(host);
   }
 
   private static boolean hasForbiddenChar(String url) {
     return url.codePoints().anyMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c));
   }
 
-  private static boolean isForbiddenHost(String rawHost) {
+  private static String normalize(String rawHost) {
     String host = rawHost.toLowerCase(Locale.ROOT);
     while (host.endsWith(".")) {
       host = host.substring(0, host.length() - 1);
     }
+    return host;
+  }
+
+  private static boolean isForbiddenHost(String rawHost) {
+    String host = normalize(rawHost);
     if (host.isEmpty() || "localhost".equals(host) || host.endsWith(".localhost")) {
       return true;
     }
@@ -73,25 +125,11 @@ public class UrlValidator {
     if (literal.indexOf('%') >= 0) {
       return true;
     }
-    byte[] bytes;
-    InetAddress address;
     try {
-      address = InetAddress.getByName(literal);
+      return !AddressPolicy.isPublic(InetAddress.getByName(literal));
     } catch (UnknownHostException e) {
       return true;
     }
-    bytes = address.getAddress();
-    if (address.isLoopbackAddress()
-        || address.isAnyLocalAddress()
-        || address.isLinkLocalAddress()
-        || address.isSiteLocalAddress()) {
-      return true;
-    }
-    if (bytes.length == 16) {
-      return (bytes[0] & 0xFE) == 0xFC;
-    }
-    // 100.64.0.0/10
-    return (bytes[0] & 0xFF) == 100 && (bytes[1] & 0xC0) == 64;
   }
 
   private static JobFailure reject() {

@@ -6,12 +6,22 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.video2podcast.config.AppProperties;
 import com.video2podcast.job.JobFailure;
 import com.video2podcast.job.JobFailure.Kind;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -31,12 +41,83 @@ class YtDlpClientTest {
 
   @TempDir Path dir;
 
+  private static final InetAddress PUBLIC = address(93, 184, 216, 34);
+  private static final InetAddress LOOPBACK = address(127, 0, 0, 1);
+
+  private EgressProxy proxy;
+  private UrlValidator validator;
+
+  private static InetAddress address(int a, int b, int c, int d) {
+    try {
+      return InetAddress.getByAddress(new byte[] {(byte) a, (byte) b, (byte) c, (byte) d});
+    } catch (UnknownHostException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static InetAddress[] resolve(String host) throws UnknownHostException {
+    if (host.startsWith("internal")) {
+      return new InetAddress[] {LOOPBACK};
+    }
+    if (host.equals("dead.test")) {
+      throw new UnknownHostException(host);
+    }
+    return new InetAddress[] {PUBLIC};
+  }
+
+  @BeforeEach
+  void startProxy() throws IOException {
+    proxy =
+        new EgressProxy(
+            YtDlpClientTest::resolve,
+            (checked, port, timeout) -> {
+              throw new IOException("no network in a unit test");
+            });
+    proxy.start();
+    validator = new UrlValidator(YtDlpClientTest::resolve);
+  }
+
+  @AfterEach
+  void stopProxy() {
+    proxy.close();
+  }
+
+  private YtDlpClient clientWith(ProcessRunner runner, AppProperties.Jobs jobs) {
+    return new YtDlpClient(runner, validator, proxy, jobs);
+  }
+
+  /** What yt-dlp would do: one CONNECT through the proxy of this run; returns the status line. */
+  private static String connectThroughProxy(List<String> args, String target) {
+    URI proxyUri = URI.create(args.get(args.indexOf("--proxy") + 1));
+    String credentials = proxyUri.getUserInfo();
+    String basic = Base64.getEncoder().encodeToString(credentials.getBytes(StandardCharsets.UTF_8));
+    try (Socket socket = new Socket(proxyUri.getHost(), proxyUri.getPort())) {
+      socket.setSoTimeout(5000);
+      socket
+          .getOutputStream()
+          .write(
+              ("CONNECT "
+                      + target
+                      + " HTTP/1.1\r\nHost: "
+                      + target
+                      + "\r\nProxy-Authorization: Basic "
+                      + basic
+                      + "\r\n\r\n")
+                  .getBytes(StandardCharsets.ISO_8859_1));
+      return new BufferedReader(
+              new InputStreamReader(socket.getInputStream(), StandardCharsets.ISO_8859_1))
+          .readLine();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
   private static ProcessResult ok(String stdout) {
     return new ProcessResult(0, stdout, "");
   }
 
-  private static YtDlpClient client(FakeProcessRunner runner) {
-    return new YtDlpClient(runner, new UrlValidator(), JOBS);
+  private YtDlpClient client(FakeProcessRunner runner) {
+    return clientWith(runner, JOBS);
   }
 
   private static void assertKind(Runnable action, Kind kind) {
@@ -59,7 +140,8 @@ class YtDlpClientTest {
     VideoMetadata meta = client(runner).fetchMetadata(URL);
 
     assertThat(meta).isEqualTo(new VideoMetadata("T", Duration.ofSeconds(61)));
-    assertThat(runner.calls.get(0))
+    List<String> args = runner.calls.get(0);
+    assertThat(args.subList(0, 8))
         .containsExactly(
             "yt-dlp",
             "--no-playlist",
@@ -68,9 +150,11 @@ class YtDlpClientTest {
             "--no-warnings",
             "--skip-download",
             "--print",
-            "%(.{title,duration,is_live,_type,playlist_index})j",
-            "--",
-            URL);
+            "%(.{title,duration,is_live,_type,playlist_index})j");
+    assertThat(args.subList(8, 12))
+        .containsExactly("--downloader", "native", "--hls-prefer-native", "--proxy");
+    assertThat(args.get(12)).matches("http://egress:[0-9a-f]{32}@127\\.0\\.0\\.1:" + proxy.port());
+    assertThat(args.subList(13, args.size())).containsExactly("--", URL);
     assertThat(runner.timeouts.get(0)).isEqualTo(Duration.ofMinutes(1));
   }
 
@@ -122,13 +206,12 @@ class YtDlpClientTest {
   @Test
   void configuredLimitAndTimeoutsAreUsed() {
     FakeProcessRunner at = FakeProcessRunner.returning(ok("{\"title\":\"T\",\"duration\":7200}"));
-    YtDlpClient client = new YtDlpClient(at, new UrlValidator(), TWO_HOURS);
+    YtDlpClient client = clientWith(at, TWO_HOURS);
     assertThat(client.fetchMetadata(URL).duration()).isEqualTo(Duration.ofHours(2));
     assertThat(at.timeouts).containsExactly(Duration.ofSeconds(7));
 
     FakeProcessRunner over = FakeProcessRunner.returning(ok("{\"title\":\"T\",\"duration\":7201}"));
-    assertThatThrownBy(
-            () -> new YtDlpClient(over, new UrlValidator(), TWO_HOURS).fetchMetadata(URL))
+    assertThatThrownBy(() -> clientWith(over, TWO_HOURS).fetchMetadata(URL))
         .isInstanceOfSatisfying(
             JobFailure.class,
             f -> {
@@ -141,7 +224,7 @@ class YtDlpClientTest {
           touch(dir.resolve("source.m4a"));
           return ok("");
         });
-    new YtDlpClient(download, new UrlValidator(), TWO_HOURS).downloadAudio(URL, dir);
+    clientWith(download, TWO_HOURS).downloadAudio(URL, dir);
     assertThat(download.timeouts).containsExactly(Duration.ofSeconds(11));
   }
 
@@ -173,6 +256,8 @@ class YtDlpClientTest {
   @Test
   void invalidUrlStartsNoProcess() {
     FakeProcessRunner runner = FakeProcessRunner.returning(ok("{}"));
+    assertKind(() -> client(runner).fetchMetadata("http://internal.test/x"), Kind.UNSUPPORTED);
+    assertKind(() -> client(runner).downloadAudio("http://internal.test/x", dir), Kind.UNSUPPORTED);
     assertKind(() -> client(runner).fetchMetadata("http://localhost/x"), Kind.UNSUPPORTED);
     assertKind(() -> client(runner).downloadAudio("http://localhost/x", dir), Kind.UNSUPPORTED);
     assertThat(runner.calls).isEmpty();
@@ -323,7 +408,9 @@ class YtDlpClientTest {
     Path result = client(runner).downloadAudio(URL, dir);
 
     assertThat(result).isEqualTo(source);
-    assertThat(runner.calls.get(0))
+    List<String> args = runner.calls.get(0);
+    String protocols = "[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']";
+    assertThat(args.subList(0, 13))
         .containsExactly(
             "yt-dlp",
             "--no-playlist",
@@ -331,11 +418,16 @@ class YtDlpClientTest {
             "1",
             "--no-warnings",
             "-f",
-            "bestaudio[ext=m4a]/bestaudio/best",
+            "bestaudio[ext=m4a]" + protocols + "/bestaudio" + protocols + "/best" + protocols,
+            "--match-filter",
+            "!is_live",
             "-o",
             dir + "/source.%(ext)s",
-            "--",
-            URL);
+            "--downloader",
+            "native");
+    assertThat(args.subList(13, 15)).containsExactly("--hls-prefer-native", "--proxy");
+    assertThat(args.get(15)).startsWith("http://egress:").endsWith(":" + proxy.port());
+    assertThat(args.subList(16, args.size())).containsExactly("--", URL);
     assertThat(runner.timeouts.get(0)).isEqualTo(Duration.ofMinutes(30));
   }
 
@@ -404,6 +496,173 @@ class YtDlpClientTest {
     FakeProcessRunner runner = FakeProcessRunner.returning(ok(""));
     assertKind(() -> client(runner).downloadAudio(URL, dir.resolve("nope")), Kind.FAILED);
     assertThat(runner.calls).isEmpty();
+  }
+
+  @Test
+  void bothCallsPinTheDownloaderAndUseOneFreshLeaseEach() {
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          touch(dir.resolve("source.m4a"));
+          return ok("{\"title\":\"T\",\"duration\":5}");
+        });
+    YtDlpClient client = client(runner);
+
+    client.fetchMetadata(URL);
+    client.downloadAudio(URL, dir);
+
+    for (List<String> args : runner.calls) {
+      int at = args.indexOf("--downloader");
+      assertThat(args.subList(at, at + 3))
+          .containsExactly("--downloader", "native", "--hls-prefer-native");
+      assertThat(args.indexOf("--proxy")).isEqualTo(args.size() - 4);
+    }
+    assertThat(runner.calls.get(0).get(runner.calls.get(0).indexOf("--proxy") + 1))
+        .isNotEqualTo(runner.calls.get(1).get(runner.calls.get(1).indexOf("--proxy") + 1));
+  }
+
+  @Test
+  void theLeaseIsClosedAfterTheRun() {
+    List<String> seen = new java.util.ArrayList<>();
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          seen.add(args.get(args.indexOf("--proxy") + 1));
+          return ok("{\"title\":\"T\",\"duration\":5}");
+        });
+
+    client(runner).fetchMetadata(URL);
+
+    assertThat(connectThroughProxy(List.of("--proxy", seen.get(0)), "public.test:443"))
+        .contains("407");
+  }
+
+  @Test
+  void aBlockedConnectionEndsMetadataAsUnsupportedWhateverTheExitCode() {
+    for (int exit : new int[] {0, 1}) {
+      FakeProcessRunner runner =
+          new FakeProcessRunner((args, timeout) -> {
+            assertThat(connectThroughProxy(args, "internal.test:443")).contains("403");
+            return new ProcessResult(exit, "{\"title\":\"T\",\"duration\":5}", "ERROR: boom");
+          });
+      assertKind(() -> client(runner).fetchMetadata(URL), Kind.UNSUPPORTED);
+    }
+  }
+
+  @Test
+  void aBlockedConnectionBeatsARunnerFailure() {
+    for (Kind kind : new Kind[] {Kind.TIMEOUT, Kind.FAILED}) {
+      FakeProcessRunner runner =
+          new FakeProcessRunner((args, timeout) -> {
+            connectThroughProxy(args, "internal.test:443");
+            throw JobFailure.of(kind);
+          });
+      assertKind(() -> client(runner).fetchMetadata(URL), Kind.UNSUPPORTED);
+    }
+  }
+
+  @Test
+  void aRunnerFailureWithoutABlockKeepsItsKind() {
+    for (Kind kind : new Kind[] {Kind.TIMEOUT, Kind.FAILED}) {
+      FakeProcessRunner runner =
+          new FakeProcessRunner((args, timeout) -> {
+            assertThat(connectThroughProxy(args, "dead.test:443")).contains("502");
+            throw JobFailure.of(kind);
+          });
+      assertKind(() -> client(runner).fetchMetadata(URL), kind);
+    }
+  }
+
+  @Test
+  void aBlockedDownloadRemovesEverySourceFileAndKeepsOthers() {
+    touch(dir.resolve("audio.wav"));
+    for (int exit : new int[] {0, 1}) {
+      FakeProcessRunner runner =
+          new FakeProcessRunner((args, timeout) -> {
+            touch(dir.resolve("source.m4a"));
+            touch(dir.resolve("source.webm.part"));
+            touch(dir.resolve("source.m4a.ytdl"));
+            connectThroughProxy(args, "internal.test:443");
+            return new ProcessResult(exit, "", "");
+          });
+
+      assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.UNSUPPORTED);
+
+      assertThat(dir.resolve("source.m4a")).doesNotExist();
+      assertThat(dir.resolve("source.webm.part")).doesNotExist();
+      assertThat(dir.resolve("source.m4a.ytdl")).doesNotExist();
+      assertThat(dir.resolve("audio.wav")).exists();
+    }
+  }
+
+  @Test
+  void aBlockedDownloadThatThenTimesOutLeavesNoFile() {
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          touch(dir.resolve("source.m4a.part"));
+          connectThroughProxy(args, "internal.test:443");
+          throw JobFailure.of(Kind.TIMEOUT);
+        });
+
+    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.UNSUPPORTED);
+
+    assertThat(dir.resolve("source.m4a.part")).doesNotExist();
+  }
+
+  @Test
+  void aBlockIsUnsupportedEvenWhenTheFilesCannotBeRemoved() {
+    Path jobDir = dir.resolve("job");
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          connectThroughProxy(args, "internal.test:443");
+          try {
+            Files.delete(jobDir);
+          } catch (IOException e) {
+            throw new UncheckedIOException(e);
+          }
+          return ok("");
+        });
+    try {
+      Files.createDirectory(jobDir);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+
+    assertKind(() -> client(runner).downloadAudio(URL, jobDir), Kind.UNSUPPORTED);
+  }
+
+  @Test
+  void aStoppedProxyFailsTheCallAndStartsNothing() {
+    proxy.close();
+    FakeProcessRunner runner = FakeProcessRunner.returning(ok("{}"));
+
+    assertKind(() -> client(runner).fetchMetadata(URL), Kind.FAILED);
+    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.FAILED);
+
+    assertThat(runner.calls).isEmpty();
+  }
+
+  @Test
+  void aNameThatDoesNotResolveIsLeftToYtDlp() {
+    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(2, "", ""));
+
+    assertKind(() -> client(runner).fetchMetadata("https://dead.test/x"), Kind.FAILED);
+
+    assertThat(runner.calls).hasSize(1);
+  }
+
+  @Test
+  void aBlockedDownloadLeavesNoFileEvenWhenTheRunnerSucceedsAfterWriting() {
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          touch(dir.resolve("source.m4a"));
+          connectThroughProxy(args, "internal.test:443");
+          return ok("");
+        });
+    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.UNSUPPORTED);
+    try (var files = Files.list(dir)) {
+      assertThat(files).isEmpty();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   @Test

@@ -136,6 +136,30 @@ When Whisper or Ollama is down, the bot keeps the link instead of failing it. Th
 
 The queue is the file `deferred-jobs.json` in the directory of `ACCESS_FILE` (the `data` volume). It survives `podman compose down` and is lost if the volume is removed. It contains user links, so do not share it.
 
+## Egress proxy and blocked addresses (TD14)
+
+Every `yt-dlp` run of the bot goes through a small HTTP proxy inside the bot (`127.0.0.1`, random port, a new token for each run; see D19 in `docs/decisions.md`). The proxy looks the host name up itself, refuses the connection when **any** answer is in a non-public range, and connects only to the address it checked. A refused connection ends the job with "This link is not a supported video." The proxy needs no setting and no published port.
+
+Blocked IPv4 ranges: `0.0.0.0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168/16`, `198.18/15`, `198.51.100/24`, `203.0.113/24`, `224/4`, `240/4`. IPv6 passes only inside `2000::/3`, minus `2001::/23`, `2001:db8::/32`, `3fff::/20` and `2002::/16`. IPv4-mapped IPv6 addresses count as their IPv4 address.
+
+Things to know on the host:
+
+- **Fake-IP DNS.** A DNS setup that answers public names with addresses from `198.18.0.0/15` (some VPN and proxy tools do this) makes every link look internal. Links then fail with "not a supported video". Switch that mode off for the host or the container's resolver.
+- **NAT64-only networks** (`64:ff9b::/96`) are blocked.
+- **Only `yt-dlp` is filtered.** Whisper, Ollama and Telegram calls of the bot are not (`host.containers.internal` stays reachable).
+- **Optional second layer.** The container network can also deny the internal ranges for the `bot` service (a Podman network with no route to the LAN and the host except the Whisper and Ollama ports). This is not required and is not tested by `./mvnw verify`.
+
+### Manual checks after a yt-dlp update (TD14)
+
+1. A real link through the bot works: `https://www.youtube.com/watch?v=jNQXAC9IVRw` gives a summary. That proves yt-dlp honours `--proxy` for everything it does.
+2. No ffmpeg-only protocol is chosen. Serve a page that offers an `rtmp://127.0.0.1:<port>` format next to nothing else, listen on that port (`nc -l 127.0.0.1 <port>`), and run, inside the container:
+
+   ```bash
+   yt-dlp --simulate -f "bestaudio[ext=m4a][protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']/bestaudio[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']/best[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']" <the local page>
+   ```
+
+   It must end with "Requested format is not available", and the listener must see no connection. The `-f` value is the one in `YtDlpClient.FORMAT`.
+
 ## Languages (T19)
 
 - **Supported:** English and Russian, detected from the audio by Whisper. The video title, the URL and the user's Telegram language play no part.
