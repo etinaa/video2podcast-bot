@@ -57,7 +57,13 @@ public class MediaAssertionSteps {
             .filter(a -> PipelineWorld.stage(a).equals("download"))
             .findFirst()
             .orElseThrow();
-    assertThat(c.get(c.indexOf("-f") + 1)).isEqualTo(s);
+    // T8 specifies the preference order; TD14 requires the security filter on every alternative.
+    String protocolFilter = "[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']";
+    String guardedPreference =
+        Arrays.stream(s.split("/"))
+            .map(preference -> preference + protocolFilter)
+            .collect(Collectors.joining("/"));
+    assertThat(c.get(c.indexOf("-f") + 1)).isEqualTo(guardedPreference);
   }
 
   @Then("the process mock records no audio delivery re-encoding invocation")

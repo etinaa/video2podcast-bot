@@ -165,7 +165,7 @@ final class AudioSupport implements AutoCloseable {
     try {
       var args = new ArrayList<>(original);
       if (args.getFirst().equals("yt-dlp")) {
-        args.addAll(1, List.of("--proxy", media.baseUrl(), "--ignore-config"));
+        args.add(1, "--ignore-config");
       }
       boolean delivery = args.getFirst().equals("ffmpeg") && args.getLast().endsWith("out.m4a");
       if (delivery) {

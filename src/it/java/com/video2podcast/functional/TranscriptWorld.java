@@ -13,7 +13,9 @@ import com.github.tomakehurst.wiremock.http.ResponseDefinition;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.video2podcast.Video2PodcastApplication;
 import com.video2podcast.bot.TelegramBot;
+import com.video2podcast.media.HostResolver;
 import com.video2podcast.media.ProcessRunner;
+import com.video2podcast.media.UpstreamConnector;
 import io.cucumber.java.After;
 import io.cucumber.java.Before;
 import java.nio.charset.StandardCharsets;
@@ -149,6 +151,22 @@ public class TranscriptWorld implements AutoCloseable {
                           }
                           : audio::run;
               c.getBeanFactory().registerSingleton("retainedFixtureProcesses", runner);
+              c.getBeanFactory()
+                  .registerSingleton(
+                      "retainedFixtureResolver", (HostResolver) PipelineWorld::fixtureAddresses);
+              c.getBeanFactory()
+                  .registerSingleton(
+                      "retainedFixtureConnector",
+                      (UpstreamConnector)
+                          (address, port, timeout) -> {
+                            if (audio == null || audio.media == null)
+                              throw new java.io.IOException("No media fixture");
+                            java.net.Socket socket = new java.net.Socket();
+                            socket.connect(
+                                new java.net.InetSocketAddress("127.0.0.1", audio.media.port()),
+                                (int) timeout.toMillis());
+                            return socket;
+                          });
             })
             .run(
                 props.entrySet().stream()
@@ -348,6 +366,22 @@ public class TranscriptWorld implements AutoCloseable {
 
   @TestConfiguration(proxyBeanMethods = false)
   static class Fixtures {
+    @Bean
+    @Primary
+    HostResolver retainedResolver(
+        @org.springframework.beans.factory.annotation.Qualifier("retainedFixtureResolver")
+            HostResolver resolver) {
+      return resolver;
+    }
+
+    @Bean
+    @Primary
+    UpstreamConnector retainedConnector(
+        @org.springframework.beans.factory.annotation.Qualifier("retainedFixtureConnector")
+            UpstreamConnector connector) {
+      return connector;
+    }
+
     @Bean
     @Primary
     Clock transcriptClock(

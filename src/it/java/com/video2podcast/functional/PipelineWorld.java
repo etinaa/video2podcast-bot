@@ -15,8 +15,10 @@ import com.video2podcast.Video2PodcastApplication;
 import com.video2podcast.bot.TelegramBot;
 import com.video2podcast.job.JobFailure;
 import com.video2podcast.media.DefaultProcessRunner;
+import com.video2podcast.media.HostResolver;
 import com.video2podcast.media.ProcessResult;
 import com.video2podcast.media.ProcessRunner;
+import com.video2podcast.media.UpstreamConnector;
 import io.cucumber.java.After;
 import io.cucumber.java.Before;
 import java.io.*;
@@ -43,6 +45,17 @@ public class PipelineWorld implements AutoCloseable {
   static final Duration WAIT = Duration.ofSeconds(30);
   final List<Event> events = new CopyOnWriteArrayList<>();
   final List<List<String>> commands = new CopyOnWriteArrayList<>();
+  ProcessRunner processOverride;
+  // Resolve fixture names without public DNS. The connector maps checked public addresses to the
+  // local media server; the production egress proxy still performs its real policy checks.
+  HostResolver resolver = PipelineWorld::fixtureAddresses;
+  UpstreamConnector connector =
+      (address, port, timeout) -> {
+        Socket socket = new Socket();
+        socket.connect(
+            new InetSocketAddress("127.0.0.1", this.proxy.port()), (int) timeout.toMillis());
+        return socket;
+      };
   final List<ProcessWindow> processWindows = new CopyOnWriteArrayList<>();
   String privateMetadataUrl;
   final Map<String, String> properties = new LinkedHashMap<>();
@@ -136,7 +149,11 @@ public class PipelineWorld implements AutoCloseable {
               if (health != null) health.attachLogs();
               c.getBeanFactory().registerSingleton("pipelineFixtureClock", clock);
               c.getBeanFactory()
-                  .registerSingleton("pipelineFixtureProcesses", (ProcessRunner) this::run);
+                  .registerSingleton(
+                      "pipelineFixtureProcesses",
+                      processOverride == null ? (ProcessRunner) this::run : processOverride);
+              c.getBeanFactory().registerSingleton("pipelineFixtureResolver", resolver);
+              c.getBeanFactory().registerSingleton("pipelineFixtureConnector", connector);
               if (deferred != null) {
                 deferred.schedule.initialize();
                 c.getBeanFactory().registerSingleton("taskScheduler", deferred.schedule);
@@ -256,6 +273,15 @@ public class PipelineWorld implements AutoCloseable {
     }
   }
 
+  static InetAddress[] fixtureAddresses(String host) throws UnknownHostException {
+    // Preserve literal addresses: even fixture redirects to loopback must be rejected by the proxy.
+    return new InetAddress[] {
+      host.contains(":") || host.matches("[0-9.]+")
+          ? InetAddress.getByName(host)
+          : InetAddress.getByAddress(new byte[] {93, (byte) 184, (byte) 216, 34})
+    };
+  }
+
   record ProcessWindow(long start, long end) {}
 
   private ProcessResult runCommand(List<String> original, Duration limit) {
@@ -286,8 +312,7 @@ public class PipelineWorld implements AutoCloseable {
       }
       if (!fake) {
         var args = new ArrayList<>(original);
-        if (args.getFirst().equals("yt-dlp"))
-          args.addAll(1, List.of("--proxy", proxy.baseUrl(), "--ignore-config"));
+        if (args.getFirst().equals("yt-dlp")) args.add(1, "--ignore-config");
         ProcessResult result = new DefaultProcessRunner().run(args, limit);
         Files.writeString(
             root.resolve("process.log"),
@@ -699,6 +724,22 @@ public class PipelineWorld implements AutoCloseable {
 
   @TestConfiguration(proxyBeanMethods = false)
   static class Fixtures {
+    @Bean
+    @Primary
+    HostResolver testResolver(
+        @org.springframework.beans.factory.annotation.Qualifier("pipelineFixtureResolver")
+            HostResolver resolver) {
+      return resolver;
+    }
+
+    @Bean
+    @Primary
+    UpstreamConnector testConnector(
+        @org.springframework.beans.factory.annotation.Qualifier("pipelineFixtureConnector")
+            UpstreamConnector connector) {
+      return connector;
+    }
+
     @Bean
     @Primary
     Clock testClock(
