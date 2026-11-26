@@ -1,0 +1,762 @@
+diff --git a/src/main/java/com/video2podcast/media/FfmpegRunner.java b/src/main/java/com/video2podcast/media/FfmpegRunner.java
+index 33d3d8c..04ae4df 100644
+--- a/src/main/java/com/video2podcast/media/FfmpegRunner.java
++++ b/src/main/java/com/video2podcast/media/FfmpegRunner.java
+@@ -154,9 +154,7 @@ public class FfmpegRunner {
+     if (result.exitCode() != 0) {
+       if (LOG.isWarnEnabled()) {
+         LOG.warn(
+-            "ffprobe exited with {}: {}",
+-            result.exitCode(),
+-            YtDlpClient.forLog(result.stderr() == null ? "" : result.stderr()));
++            "ffprobe exited with {}: {}", result.exitCode(), LogMask.forLog(result.stderr(), null));
+       }
+       return Optional.empty();
+     }
+@@ -177,7 +175,7 @@ public class FfmpegRunner {
+     if (result.exitCode() != 0) {
+       String stderr = result.stderr() == null ? "" : result.stderr();
+       if (LOG.isWarnEnabled()) {
+-        LOG.warn("ffmpeg exited with {}: {}", result.exitCode(), YtDlpClient.forLog(stderr));
++        LOG.warn("ffmpeg exited with {}: {}", result.exitCode(), LogMask.forLog(stderr, null));
+       }
+       throw JobFailure.of(JobFailure.Kind.FAILED);
+     }
+diff --git a/src/main/java/com/video2podcast/media/LogMask.java b/src/main/java/com/video2podcast/media/LogMask.java
+new file mode 100644
+index 0000000..a6d47df
+--- /dev/null
++++ b/src/main/java/com/video2podcast/media/LogMask.java
+@@ -0,0 +1,173 @@
++package com.video2podcast.media;
++
++import java.net.URI;
++import java.net.URISyntaxException;
++import java.net.URLDecoder;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Set;
++import java.util.function.UnaryOperator;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * Turns tool output (yt-dlp, ffmpeg) into a log string without links and video IDs: every http(s)
++ * URL, the link the user sent (in the forms yt-dlp echoes it) and the ID after the extractor tag
++ * ({@code [youtube] <id>:}) are replaced. The extractor name and the reason stay readable.
++ */
++final class LogMask {
++
++  /** Replaces every http/https URL and the submitted link. */
++  static final String URL_PLACEHOLDER = "<url>";
++
++  /** Replaces the video ID after "[extractor] ". */
++  static final String ID_PLACEHOLDER = "<id>";
++
++  /** Raw text longer than this is cut before masking (guards the regexes). */
++  static final int INPUT_LIMIT = 65_536;
++
++  /** Length of the logged text, counted after masking. */
++  static final int LOG_LIMIT = 2000;
++
++  private static final int MIN_FORM_LENGTH = 4;
++  private static final int MIN_REPEATED_ID_LENGTH = 6;
++  private static final int MAX_REPEATED_IDS = 50;
++  private static final String DOWNLOAD_TAG = "[download]";
++  private static final String TOKEN_TAIL = "[^\\s'\"<>]*";
++
++  private static final Pattern ANY_URL =
++      Pattern.compile("https?://[^\\s'\"<>]+", Pattern.CASE_INSENSITIVE);
++  private static final Pattern SCHEME_NAME = Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]*:(?=//)");
++  private static final Pattern SCHEME = Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]*:(//)?");
++  // Bounded, so that no input makes the scan quadratic.
++  private static final Pattern TAGGED_ID =
++      Pattern.compile("(\\[[^\\]\\s]{1,64}\\]) ([^\\s:]{1,200}?):(?=\\s|$)");
++
++  private LogMask() {}
++
++  /**
++   * The text for a log line: masked, then cut to {@link #LOG_LIMIT}, then on one line.
++   *
++   * @param text yt-dlp (or ffmpeg) output; null counts as ""
++   * @param submittedLink the link the user sent; null or blank when there is none
++   * @return never null; contains no CR or LF; at most {@link #LOG_LIMIT} chars
++   */
++  static String forLog(String text, String submittedLink) {
++    String raw = text == null ? "" : text;
++    if (raw.length() > INPUT_LIMIT) {
++      raw = raw.substring(0, INPUT_LIMIT);
++    }
++    String masked = mask(raw, submittedLink);
++    if (masked.length() > LOG_LIMIT) {
++      masked = masked.substring(0, LOG_LIMIT);
++    }
++    return masked.replace('\r', ' ').replace('\n', ' ');
++  }
++
++  /** The masking step alone (no cut, no line flattening). */
++  static String mask(String text, String submittedLink) {
++    String result = text == null ? "" : text;
++    for (Pattern form : linkForms(submittedLink)) {
++      result = form.matcher(result).replaceAll(Matcher.quoteReplacement(URL_PLACEHOLDER));
++    }
++    result = ANY_URL.matcher(result).replaceAll(Matcher.quoteReplacement(URL_PLACEHOLDER));
++    return maskIds(result);
++  }
++
++  private static String maskIds(String text) {
++    Set<String> repeated = new LinkedHashSet<>();
++    Matcher matcher = TAGGED_ID.matcher(text);
++    StringBuilder out = new StringBuilder(text.length());
++    while (matcher.find()) {
++      String id = matcher.group(2);
++      if (DOWNLOAD_TAG.equals(matcher.group(1))) {
++        matcher.appendReplacement(out, Matcher.quoteReplacement(matcher.group()));
++        continue;
++      }
++      if (id.length() >= MIN_REPEATED_ID_LENGTH
++          && id.indexOf('<') < 0
++          && repeated.size() < MAX_REPEATED_IDS) {
++        repeated.add(id);
++      }
++      matcher.appendReplacement(
++          out, Matcher.quoteReplacement(matcher.group(1) + " " + ID_PLACEHOLDER + ":"));
++    }
++    matcher.appendTail(out);
++    String result = out.toString();
++    if (repeated.isEmpty()) {
++      return result;
++    }
++    List<String> quoted = new ArrayList<>();
++    for (String id : repeated) {
++      quoted.add(Pattern.quote(id));
++    }
++    Pattern again =
++        Pattern.compile("(?<![A-Za-z0-9_-])(?:" + String.join("|", quoted) + ")(?![A-Za-z0-9_-])");
++    return again.matcher(result).replaceAll(Matcher.quoteReplacement(ID_PLACEHOLDER));
++  }
++
++  /** Patterns for the forms of the link, longest first; each also takes the rest of its token. */
++  private static List<Pattern> linkForms(String submittedLink) {
++    if (submittedLink == null || submittedLink.isBlank()) {
++      return List.of();
++    }
++    String link = submittedLink.strip();
++    Set<String> forms = new LinkedHashSet<>();
++    forms.add(link);
++    expand(forms, LogMask::withoutFragment);
++    expand(forms, LogMask::withoutSchemeKeepingSlashes);
++    expand(forms, LogMask::withoutScheme);
++    expand(forms, LogMask::decoded);
++    expand(forms, LogMask::encoded);
++    expand(forms, LogMask::withoutTrailingSlash);
++    return forms.stream()
++        .filter(form -> form.length() >= MIN_FORM_LENGTH)
++        .sorted(Comparator.comparingInt(String::length).reversed())
++        .map(form ->
++            Pattern.compile(
++                Pattern.quote(form) + TOKEN_TAIL, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE))
++        .toList();
++  }
++
++  private static void expand(Set<String> forms, UnaryOperator<String> derive) {
++    for (String form : List.copyOf(forms)) {
++      forms.add(derive.apply(form));
++    }
++  }
++
++  private static String withoutFragment(String form) {
++    int hash = form.indexOf('#');
++    return hash < 0 ? form : form.substring(0, hash);
++  }
++
++  private static String withoutScheme(String form) {
++    return SCHEME.matcher(form).replaceFirst("");
++  }
++
++  private static String withoutSchemeKeepingSlashes(String form) {
++    return SCHEME_NAME.matcher(form).replaceFirst("");
++  }
++
++  private static String decoded(String form) {
++    try {
++      return URLDecoder.decode(form.replace("+", "%2B"), StandardCharsets.UTF_8);
++    } catch (IllegalArgumentException e) {
++      return form;
++    }
++  }
++
++  private static String encoded(String form) {
++    try {
++      return new URI(form).toASCIIString();
++    } catch (URISyntaxException e) {
++      return form;
++    }
++  }
++
++  private static String withoutTrailingSlash(String form) {
++    return form.endsWith("/") ? form.substring(0, form.length() - 1) : form;
++  }
++}
+diff --git a/src/main/java/com/video2podcast/media/YtDlpClient.java b/src/main/java/com/video2podcast/media/YtDlpClient.java
+index 8dcd847..7f5a8b4 100644
+--- a/src/main/java/com/video2podcast/media/YtDlpClient.java
++++ b/src/main/java/com/video2podcast/media/YtDlpClient.java
+@@ -31,7 +31,6 @@ public class YtDlpClient {
+    */
+   private static final String PRINT_FIELDS = "%(.{title,duration,is_live,_type,playlist_index})j";
+ 
+-  private static final int LOG_LIMIT = 2000;
+   private static final Set<String> COLLECTIONS = Set.of("playlist", "multi_video");
+ 
+   /**
+@@ -77,7 +76,7 @@ public class YtDlpClient {
+             url,
+             jobs.metadataTimeout(),
+             null);
+-    requireSuccess(result);
++    requireSuccess(result, url);
+     return parse(result.stdout());
+   }
+ 
+@@ -117,7 +116,7 @@ public class YtDlpClient {
+             url,
+             jobs.downloadTimeout(),
+             jobDir);
+-    requireSuccess(result);
++    requireSuccess(result, url);
+     List<Path> sources = sourceFiles(jobDir, false);
+     if (sources.size() != 1) {
+       throw JobFailure.of(JobFailure.Kind.FAILED);
+@@ -174,22 +173,28 @@ public class YtDlpClient {
+         : JobFailure.of(JobFailure.Kind.UNSUPPORTED, cause);
+   }
+ 
+-  private void requireSuccess(ProcessResult result) {
++  private void requireSuccess(ProcessResult result, String url) {
+     if (result.exitCode() != 0) {
+       String stderr = result.stderr() == null ? "" : result.stderr();
+       if (LOG.isWarnEnabled()) {
+-        LOG.warn("yt-dlp exited with {}: {}", result.exitCode(), forLog(stderr));
++        LOG.warn("yt-dlp exited with {}: {}", result.exitCode(), LogMask.forLog(stderr, url));
+       }
+       throw JobFailure.of(StderrClassifier.classify(stderr));
+     }
+   }
+ 
++  // The Jackson exception quotes stdout, which can be a link, so it is not kept as the cause.
++  @SuppressWarnings("PMD.PreserveStackTrace")
+   private VideoMetadata parse(String stdout) {
+     JsonNode root;
+     try {
+       root = Json.MAPPER.readTree(stdout);
+     } catch (IOException | RuntimeException e) {
+-      throw JobFailure.of(JobFailure.Kind.FAILED, e);
++      if (LOG.isWarnEnabled()) {
++        LOG.warn(
++            "yt-dlp printed metadata that is not valid JSON ({})", e.getClass().getSimpleName());
++      }
++      throw JobFailure.of(JobFailure.Kind.FAILED);
+     }
+     if (root == null || !root.isObject()) {
+       throw JobFailure.of(JobFailure.Kind.FAILED);
+@@ -240,9 +245,4 @@ public class YtDlpClient {
+     }
+     return found;
+   }
+-
+-  static String forLog(String stderr) {
+-    String text = stderr.length() > LOG_LIMIT ? stderr.substring(0, LOG_LIMIT) : stderr;
+-    return text.replace('\r', ' ').replace('\n', ' ');
+-  }
+ }
+diff --git a/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java b/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java
+index bb2a268..884eadf 100644
+--- a/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java
++++ b/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java
+@@ -396,4 +396,32 @@ class FfmpegRunnerTest {
+                 .encodeM4a(dir.resolve("s.webm"), target, 64, true),
+         Kind.FAILED);
+   }
++
++  @Test
++  void aFailedProbeLogsStderrWithoutLinks() {
++    FakeProcessRunner runner =
++        FakeProcessRunner.returning(
++            new ProcessResult(1, "", "comment: https://example.com/watch?v=abc\nboom"));
++
++    try (LogCapture log = new LogCapture()) {
++      assertThat(new FfmpegRunner(runner, JOBS).probeAudioCodec(dir.resolve("source.m4a")))
++          .isEmpty();
++
++      assertThat(log.messages()).containsExactly("ffprobe exited with 1: comment: <url> boom");
++    }
++  }
++
++  @Test
++  void aFailedEncodeLogsStderrWithoutLinks() {
++    FakeProcessRunner runner =
++        FakeProcessRunner.returning(
++            new ProcessResult(1, "", "comment: https://example.com/watch?v=abc\nboom"));
++
++    try (LogCapture log = new LogCapture()) {
++      assertKind(
++          () -> new FfmpegRunner(runner, JOBS).toWav(dir.resolve("source.m4a"), dir), Kind.FAILED);
++
++      assertThat(log.messages()).containsExactly("ffmpeg exited with 1: comment: <url> boom");
++    }
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/media/LogCapture.java b/src/test/java/com/video2podcast/media/LogCapture.java
+new file mode 100644
+index 0000000..a73dfa6
+--- /dev/null
++++ b/src/test/java/com/video2podcast/media/LogCapture.java
+@@ -0,0 +1,45 @@
++package com.video2podcast.media;
++
++import ch.qos.logback.classic.Logger;
++import ch.qos.logback.classic.spi.ILoggingEvent;
++import ch.qos.logback.core.read.ListAppender;
++import java.util.List;
++import org.slf4j.LoggerFactory;
++
++/** Collects every log event of the JVM (root logger) until closed. */
++final class LogCapture implements AutoCloseable {
++
++  private final ListAppender<ILoggingEvent> appender = new ListAppender<>();
++  private final Logger root = (Logger) LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME);
++
++  LogCapture() {
++    appender.start();
++    root.addAppender(appender);
++  }
++
++  List<ILoggingEvent> events() {
++    return List.copyOf(appender.list);
++  }
++
++  List<String> messages() {
++    return events().stream().map(ILoggingEvent::getFormattedMessage).toList();
++  }
++
++  /** Every formatted message and the message of every throwable in the cause chain. */
++  String text() {
++    StringBuilder text = new StringBuilder();
++    for (ILoggingEvent event : events()) {
++      text.append(event.getFormattedMessage()).append('\n');
++      for (var proxy = event.getThrowableProxy(); proxy != null; proxy = proxy.getCause()) {
++        text.append(proxy.getClassName()).append(": ").append(proxy.getMessage()).append('\n');
++      }
++    }
++    return text.toString();
++  }
++
++  @Override
++  public void close() {
++    root.detachAppender(appender);
++    appender.stop();
++  }
++}
+diff --git a/src/test/java/com/video2podcast/media/LogMaskTest.java b/src/test/java/com/video2podcast/media/LogMaskTest.java
+new file mode 100644
+index 0000000..e3b8856
+--- /dev/null
++++ b/src/test/java/com/video2podcast/media/LogMaskTest.java
+@@ -0,0 +1,182 @@
++package com.video2podcast.media;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatCode;
++import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
++
++import java.time.Duration;
++import org.junit.jupiter.api.Test;
++
++class LogMaskTest {
++
++  private static final String LINK = "https://www.youtube.com/watch?v=jNQXAC9IVRw&t=5#frag";
++
++  private static String mask(String text) {
++    return LogMask.mask(text, null);
++  }
++
++  @Test
++  void everyHttpUrlIsMaskedAndTheTextAroundItStays() {
++    assertThat(mask("[youtube] Extracting URL: https://a.example/v?x=1"))
++        .isEqualTo("[youtube] Extracting URL: <url>");
++    assertThat(mask("ERROR: Unsupported URL: HTTP://a.example/x y"))
++        .isEqualTo("ERROR: Unsupported URL: <url> y");
++    assertThat(mask("Redirecting to \"http://b.example/r\" now"))
++        .isEqualTo("Redirecting to \"<url>\" now");
++    assertThat(mask("see [https://c.example/m3u8] and <https://d.example/p> end"))
++        .isEqualTo("see [<url> and <<url>> end");
++  }
++
++  @Test
++  void theSubmittedLinkIsMaskedInEveryEchoedForm() {
++    String[] echoes = {
++      LINK,
++      "https://www.youtube.com/watch?v=jNQXAC9IVRw&t=5",
++      "//www.youtube.com/watch?v=jNQXAC9IVRw&t=5",
++      "www.youtube.com/watch?v=jNQXAC9IVRw&t=5",
++      "HTTPS://WWW.YOUTUBE.COM/WATCH?V=JNQXAC9IVRW&T=5",
++    };
++    for (String echo : echoes) {
++      assertThat(LogMask.mask("got " + echo + " end", LINK)).isEqualTo("got <url> end");
++    }
++  }
++
++  @Test
++  void aLinkWithEscapesIsMaskedDecodedAndEncoded() {
++    String link = "https://example.com/a%20b/café";
++    assertThat(LogMask.mask("x https://example.com/a b/café y", link)).isEqualTo("x <url> y");
++    assertThat(LogMask.mask("x example.com/a%20b/caf%C3%A9 y", link)).isEqualTo("x <url> y");
++  }
++
++  @Test
++  void aTrailingSlashIsPartOfTheForm() {
++    assertThat(LogMask.mask("a example.com/v b", "https://example.com/v/")).isEqualTo("a <url> b");
++  }
++
++  @Test
++  void theRestOfTheTokenAfterTheLinkIsMaskedToo() {
++    assertThat(LogMask.mask("a example.com/v/other?q=1 b", "https://example.com/v/"))
++        .isEqualTo("a <url> b");
++  }
++
++  @Test
++  void shortFormsAreNotUsed() {
++    assertThat(LogMask.mask("a b.c abc", "b.c")).isEqualTo("a b.c abc");
++    assertThat(LogMask.mask("a b.co abc", "b.co")).isEqualTo("a <url> abc");
++  }
++
++  @Test
++  void theIdAfterTheExtractorIsMaskedAndTheReasonStays() {
++    assertThat(mask("ERROR: [youtube] jNQXAC9IVRw: Video unavailable"))
++        .isEqualTo("ERROR: [youtube] <id>: Video unavailable");
++    assertThat(mask("[youtube:tab] PLabc123xyz: Downloading page"))
++        .isEqualTo("[youtube:tab] <id>: Downloading page");
++    assertThat(mask("[generic] v: Downloading")).isEqualTo("[generic] <id>: Downloading");
++    assertThat(mask("[info] jNQXAC9IVRw: Downloading 1 format(s)"))
++        .isEqualTo("[info] <id>: Downloading 1 format(s)");
++    assertThat(mask("[info] jNQXAC9IVRw:")).isEqualTo("[info] <id>:");
++  }
++
++  @Test
++  void aLongIdIsMaskedEverywhereAsAWholeToken() {
++    assertThat(mask("[youtube] jNQXAC9IVRw: a\nmid jNQXAC9IVRw end jNQXAC9IVRwX -jNQXAC9IVRw"))
++        .isEqualTo("[youtube] <id>: a\nmid <id> end jNQXAC9IVRwX -jNQXAC9IVRw");
++  }
++
++  @Test
++  void aShortIdIsMaskedOnlyWhereItIsFound() {
++    assertThat(mask("[generic] abcde: x abcde")).isEqualTo("[generic] <id>: x abcde");
++    assertThat(mask("[generic] abcdef: x abcdef")).isEqualTo("[generic] <id>: x <id>");
++  }
++
++  @Test
++  void downloadLinesAndExtractingLinesAreLeftAlone() {
++    assertThat(mask("[download] Destination: /w/j1/source.m4a"))
++        .isEqualTo("[download] Destination: /w/j1/source.m4a");
++    assertThat(mask("[download] Got error: boom")).isEqualTo("[download] Got error: boom");
++    assertThat(mask("[youtube] Extracting URL: x")).isEqualTo("[youtube] Extracting URL: x");
++    assertThat(mask("no tag here: nothing")).isEqualTo("no tag here: nothing");
++  }
++
++  @Test
++  void aWholeStderrKeepsTheExtractorAndTheReason() {
++    String stderr =
++        "[youtube] Extracting URL: "
++            + LINK
++            + "\n"
++            + "[youtube] jNQXAC9IVRw: Downloading player\n"
++            + "ERROR: [youtube] jNQXAC9IVRw: Video unavailable\n";
++    assertThat(LogMask.forLog(stderr, LINK))
++        .isEqualTo(
++            "[youtube] Extracting URL: <url> [youtube] <id>: Downloading player"
++                + " ERROR: [youtube] <id>: Video unavailable ");
++  }
++
++  @Test
++  void aLinkAtTheCutIsMaskedBeforeTheCut() {
++    String text = "a".repeat(1989) + " https://secret.example/v?t=1 " + "b".repeat(100);
++    String logged = LogMask.forLog(text, null);
++    assertThat(logged).doesNotContain("http").doesNotContain("secret").hasSize(LogMask.LOG_LIMIT);
++    assertThat(logged).contains("<url>");
++  }
++
++  @Test
++  void aLongTextIsCutToTheLimitAfterMasking() {
++    assertThat(LogMask.forLog("c".repeat(5000), null)).hasSize(2000);
++    assertThat(LogMask.forLog("c".repeat(2000), null)).hasSize(2000);
++    assertThat(LogMask.forLog("c".repeat(1999), null)).hasSize(1999);
++  }
++
++  @Test
++  void aLinkBeyondTheInputLimitNeverShowsAsAReadablePrefix() {
++    String text = "a ".repeat(LogMask.INPUT_LIMIT / 2 - 5) + " https://secret.example/path";
++    assertThat(LogMask.forLog(text, null)).doesNotContain("secret");
++    String half = "a".repeat(LogMask.INPUT_LIMIT - 20) + " https://secret.example/path";
++    assertThat(LogMask.forLog(half, null)).doesNotContain("secret");
++  }
++
++  @Test
++  void theResultIsOneLine() {
++    String text = LogMask.forLog("a\r\nb" + "c".repeat(5000), null);
++    assertThat(text).hasSize(2000).doesNotContain("\n").doesNotContain("\r").startsWith("a  b");
++  }
++
++  @Test
++  void oddInputNeverThrows() {
++    assertThat(LogMask.forLog(null, null)).isEmpty();
++    assertThat(LogMask.forLog("", "")).isEmpty();
++    assertThat(LogMask.forLog("x", "   ")).isEqualTo("x");
++    assertThatCode(() -> LogMask.mask("x http://[bad y", "http://[bad")).doesNotThrowAnyException();
++    assertThat(LogMask.mask("x http://[bad y", "http://[bad")).isEqualTo("x <url> y");
++    assertThat(LogMask.mask("x https://e.com/%zz y", "https://e.com/%zz")).isEqualTo("x <url> y");
++    assertThat(LogMask.mask("a+b example.com/a+b c", "https://example.com/a+b"))
++        .isEqualTo("a+b <url> c");
++  }
++
++  @Test
++  void maskingIsIdempotent() {
++    String text =
++        "[youtube] Extracting URL: " + LINK + "\nERROR: [youtube] jNQXAC9IVRw: x jNQXAC9IVRw <id>:";
++    String once = LogMask.mask(text, LINK);
++    assertThat(LogMask.mask(once, LINK)).isEqualTo(once);
++  }
++
++  @Test
++  void bigInputsAreFast() {
++    String tags = "[a] ".repeat(1_300_000);
++    String noSpaces = "x".repeat(5_000_000);
++    String brackets = "[".repeat(5_000_000);
++    assertTimeoutPreemptively(Duration.ofSeconds(2), () -> LogMask.forLog(tags, LINK));
++    assertTimeoutPreemptively(Duration.ofSeconds(2), () -> LogMask.forLog(noSpaces, LINK));
++    assertTimeoutPreemptively(Duration.ofSeconds(2), () -> LogMask.forLog(brackets, LINK));
++    String manyIds = "[a] abcdefg: ".repeat(5000);
++    assertTimeoutPreemptively(Duration.ofSeconds(2), () -> LogMask.forLog(manyIds, LINK));
++  }
++
++  @Test
++  void maskNeverShortensTheLimitsOfTheConstants() {
++    assertThat(LogMask.URL_PLACEHOLDER).isEqualTo("<url>");
++    assertThat(LogMask.ID_PLACEHOLDER).isEqualTo("<id>");
++    assertThat(LogMask.INPUT_LIMIT).isEqualTo(65_536);
++  }
++}
+diff --git a/src/test/java/com/video2podcast/media/YtDlpClientTest.java b/src/test/java/com/video2podcast/media/YtDlpClientTest.java
+index 68b38c3..88672d4 100644
+--- a/src/test/java/com/video2podcast/media/YtDlpClientTest.java
++++ b/src/test/java/com/video2podcast/media/YtDlpClientTest.java
+@@ -665,9 +665,203 @@ class YtDlpClientTest {
+     }
+   }
+ 
++  // ---- what reaches the log (TD15) ----
++
++  private static final String SECRET_URL = "https://example.com/v?token=abc";
++  private static final String ID = "jNQXAC9IVRw";
++
++  private LogCapture log;
++
++  @BeforeEach
++  void captureLog() {
++    log = new LogCapture();
++  }
++
++  @AfterEach
++  void releaseLog() {
++    log.close();
++  }
++
++  private void assertNoSecretInLog() {
++    assertThat(log.text())
++        .doesNotContain(ID)
++        .doesNotContain("token=abc")
++        .doesNotContain("example.com")
++        .doesNotContain("https://")
++        .doesNotContain("secret/path")
++        .doesNotContain("private-videos");
++  }
++
++  private static String noisyStderr() {
++    return "[youtube] Extracting URL: "
++        + SECRET_URL
++        + "\n[youtube] "
++        + ID
++        + ": Downloading player\nWARNING: redirect to https://example.com/redirect?token=abc\n"
++        + "ERROR: [youtube] "
++        + ID
++        + ": Video unavailable (example.com/v?token=abc)\n";
++  }
++
++  private static final String EXPECTED_LINE =
++      "yt-dlp exited with 1: [youtube] Extracting URL: <url> [youtube] <id>: Downloading player"
++          + " WARNING: redirect to <url> ERROR: [youtube] <id>: Video unavailable (<url> ";
++
++  @Test
++  void aFailedMetadataCallLogsOneMaskedLine() {
++    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", noisyStderr()));
++
++    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.FAILED);
++
++    assertThat(log.messages()).containsExactly(EXPECTED_LINE);
++    assertNoSecretInLog();
++  }
++
++  @Test
++  void aFailedDownloadLogsOneMaskedLine() {
++    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", noisyStderr()));
++
++    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.FAILED);
++
++    assertThat(log.messages()).containsExactly(EXPECTED_LINE);
++    assertNoSecretInLog();
++  }
++
++  @Test
++  void aMarkerInsideALinkStillClassifiesButIsNotLogged() {
++    FakeProcessRunner runner =
++        FakeProcessRunner.returning(
++            new ProcessResult(1, "", "ERROR: Unable to open https://x.example/private-videos"));
++
++    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.PRIVATE);
++
++    assertThat(log.messages()).containsExactly("yt-dlp exited with 1: ERROR: Unable to open <url>");
++    assertNoSecretInLog();
++  }
++
++  @Test
++  void aTimeoutLogsNothingFromTheClient() {
++    FakeProcessRunner runner =
++        new FakeProcessRunner((args, timeout) -> {
++          throw JobFailure.of(Kind.TIMEOUT);
++        });
++
++    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.TIMEOUT);
++    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.TIMEOUT);
++
++    assertThat(log.events()).isEmpty();
++    assertNoSecretInLog();
++  }
++
++  @Test
++  void aRunnerFailureLogsNothingFromTheClient() {
++    FakeProcessRunner runner =
++        new FakeProcessRunner((args, timeout) -> {
++          throw JobFailure.of(Kind.FAILED, new IOException("Cannot run program \"yt-dlp\""));
++        });
++
++    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.FAILED);
++    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.FAILED);
++
++    assertThat(log.events()).isEmpty();
++    assertNoSecretInLog();
++  }
++
++  @Test
++  void aBlockedDownloadLogsOnlyTheProxyLine() {
++    FakeProcessRunner runner =
++        new FakeProcessRunner((args, timeout) -> {
++          connectThroughProxy(args, "internal.example:443");
++          return new ProcessResult(1, "", noisyStderr());
++        });
++
++    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.UNSUPPORTED);
++
++    assertThat(log.messages()).hasSize(1);
++    assertThat(log.messages().get(0)).startsWith("egress blocked: range=").contains("port=443");
++    assertThat(log.text()).doesNotContain("internal.example").doesNotContain("secret");
++    assertNoSecretInLog();
++  }
++
+   @Test
+-  void logTextIsTruncatedAndOneLine() {
+-    String text = YtDlpClient.forLog("a\r\nb" + "c".repeat(5000));
+-    assertThat(text).hasSize(2000).doesNotContain("\n").doesNotContain("\r");
++  void theLineAboutFilesThatCannotBeRemovedHoldsNoLink() {
++    Path jobDir = dir.resolve("job2");
++    try {
++      Files.createDirectory(jobDir);
++    } catch (IOException e) {
++      throw new UncheckedIOException(e);
++    }
++    FakeProcessRunner runner =
++        new FakeProcessRunner((args, timeout) -> {
++          connectThroughProxy(args, "internal.example:443");
++          try {
++            Files.delete(jobDir);
++          } catch (IOException e) {
++            throw new UncheckedIOException(e);
++          }
++          return ok("");
++        });
++
++    assertKind(() -> client(runner).downloadAudio(SECRET_URL, jobDir), Kind.UNSUPPORTED);
++
++    assertThat(log.messages()).contains("Could not remove the files of a blocked download");
++    assertNoSecretInLog();
++  }
++
++  @Test
++  void metadataThatIsNotJsonLogsOnlyTheExceptionClass() {
++    for (String stdout :
++        new String[] {SECRET_URL, "not json", "{\"title\":\"T\",\"duration\":5} " + SECRET_URL}) {
++      FakeProcessRunner runner = FakeProcessRunner.returning(ok(stdout));
++      assertThatThrownBy(() -> client(runner).fetchMetadata(SECRET_URL))
++          .isInstanceOfSatisfying(
++              JobFailure.class,
++              f -> {
++                assertThat(f.kind()).isEqualTo(Kind.FAILED);
++                assertThat(f.getCause()).isNull();
++              });
++    }
++
++    assertThat(log.messages())
++        .hasSize(3)
++        .allMatch(m -> m.matches("yt-dlp printed metadata that is not valid JSON \\(\\w+\\)"));
++    assertThat(log.messages().get(0)).endsWith("(JsonParseException)");
++    assertNoSecretInLog();
++  }
++
++  @Test
++  void metadataThatParsesButIsNotAnObjectLogsNothing() {
++    for (String stdout : new String[] {"[1]", ""}) {
++      FakeProcessRunner runner = FakeProcessRunner.returning(ok(stdout));
++      assertThatThrownBy(() -> client(runner).fetchMetadata(SECRET_URL))
++          .isInstanceOfSatisfying(
++              JobFailure.class,
++              f -> {
++                assertThat(f.kind()).isEqualTo(Kind.FAILED);
++                assertThat(f.getCause()).isNull();
++              });
++    }
++
++    assertThat(log.events()).isEmpty();
++  }
++
++  @Test
++  void aSuccessfulRunLogsNothingWhateverStderrHolds() {
++    FakeProcessRunner runner =
++        FakeProcessRunner.returning(
++            new ProcessResult(0, "{\"title\":\"T\",\"duration\":5}", noisyStderr()));
++
++    client(runner).fetchMetadata(SECRET_URL);
++
++    assertThat(log.events()).isEmpty();
++  }
++
++  @Test
++  void aNullStderrOnFailureLogsAnEmptyText() {
++    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(2, "", null));
++
++    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.FAILED);
++
++    assertThat(log.messages()).containsExactly("yt-dlp exited with 2: ");
+   }
+ }

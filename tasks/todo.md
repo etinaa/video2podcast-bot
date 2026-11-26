@@ -413,7 +413,7 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: T8, TD5
   - Files: `media/UrlValidator.java`, `media/YtDlpClient.java`, a new connect-time guard (e.g. `media/EgressProxy`), `config/*`, `docs/decisions.md`, `docs/host-setup.md`, tests
 
-- [~] **TD15 [security]: No user links in yt-dlp error logs** (S)
+- [x] **TD15 [security]: No user links in yt-dlp error logs** (S)
   - Why: review 2026-11-26, finding 2. `YtDlpClient` logs up to 2000 characters of yt-dlp stderr at WARN, which usually contains the URL. The rest of the code never logs links.
   - Type: technical task (owner, 2026-11-26): Architect, Developer, both reviewers; no Analyst, no Tester, no Gherkin.
   - Acceptance:
