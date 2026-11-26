@@ -466,7 +466,7 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: TD2, TD6, T19
   - Files: `src/test`, `src/it` (Tester), `pom.xml` if needed
 
-- [~] **TD21 [debt]: Idle timeout for half-closed proxy tunnels** (S)
+- [x] **TD21 [debt]: Idle timeout for half-closed proxy tunnels** (S)
   - Why: TD14 dev review round 1 (reviewer-claude, suggestion). After the client half-closes, `EgressProxy` waits for the upstream with no bound, so an idle upstream (keep-alive, a stalled CDN) holds the tunnel and one of the 64 connection slots until the yt-dlp run ends; many such tunnels in one run could turn later requests into 503.
   - Type: technical task (owner, 2026-11-26): Architect, Developer, both reviewers; no Analyst, no Tester, no Gherkin.
   - Acceptance:

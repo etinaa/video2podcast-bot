@@ -21,7 +21,7 @@ The 5-argument form delegates to the new one, so no existing test changes.
 
 A `setSoTimeout` after the half-close does not work: the `down` thread is already blocked in `read` and keeps the timeout it started with (0). So the idle time is measured by the pump instead:
 
-- `down` (upstream -> client) records `lastDown = System.nanoTime()` in an `AtomicLong` (or a `volatile long`) after every successful `read`. Initial value: the pump start.
+- `down` (upstream -> client) records `lastDown = System.nanoTime()` in an `AtomicLong` (or a `volatile long`) after every successful `read`. Initial value: the pump start; after the client half-close and `shutdownOutput()` it is raised to now, so the idle time counts from the half-close and a client that sent for longer than 30 s is not cut at once (Developer's adjustment, accepted in dev review round 1).
 - The client side `copy(in, toUpstream)` ends (client half-close, FIN), then `upstream.shutdownOutput()` as now.
 - Then, instead of `down.join()`: loop `while (down.isAlive())`: `idle = now - lastDown`; if `idle >= IDLE_TIMEOUT` stop waiting; else `down.join(IDLE_TIMEOUT - idle)`. A wait ends early when `down` finishes.
 - The timeout is **only** armed after the client half-close. Before it, behaviour is unchanged (no timeout on either direction, as in D19). Every chunk from the upstream restarts the idle time, so a running download or a slow but steady answer is never cut.
@@ -50,3 +50,8 @@ No fake clock. The package-private constructor takes `idle = Duration.ofMillis(3
 ## Risk, stated
 
 A plain `http://` request whose client half-closes after the request and whose upstream takes more than 30 s to send the first byte is cut. yt-dlp's own socket timeout (20 s default) fires first, so this is not a new failure.
+
+## Implementation notes (dev review round 1)
+
+- The idle test asserts the client's EOF rather than the upstream stub seeing its socket closed: the stub cannot tell the proxy's close from the half-close FIN, and the client's EOF comes only after the proxy has closed the upstream.
+- Reviewer suggestions not taken (non-blocking): refresh `lastDown` also after the write to the client (a back-pressured client can shorten the window); a delayed-half-close test that pins the adjustment above; polling for the second CONNECT in the slot test.

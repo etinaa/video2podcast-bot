@@ -1,0 +1,211 @@
+diff --git a/src/main/java/com/video2podcast/media/EgressProxy.java b/src/main/java/com/video2podcast/media/EgressProxy.java
+index 131c7fd..ed71e97 100644
+--- a/src/main/java/com/video2podcast/media/EgressProxy.java
++++ b/src/main/java/com/video2podcast/media/EgressProxy.java
+@@ -25,6 +25,7 @@ import java.util.Set;
+ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicLong;
+ import java.util.concurrent.atomic.AtomicReference;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+@@ -43,6 +44,7 @@ public class EgressProxy implements AutoCloseable {
+ 
+   static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
+   static final Duration HEAD_TIMEOUT = Duration.ofSeconds(10);
++  static final Duration IDLE_TIMEOUT = Duration.ofSeconds(30);
+   static final int MAX_CONNECTIONS_PER_LEASE = 64;
+   private static final int MAX_HEAD_BYTES = 16 * 1024;
+   private static final int BUFFER_BYTES = 16 * 1024;
+@@ -60,6 +62,7 @@ public class EgressProxy implements AutoCloseable {
+   private final Duration connectTimeout;
+   private final Duration headTimeout;
+   private final int maxConnections;
++  private final Duration idleTimeout;
+   private final SecureRandom random = new SecureRandom();
+   private final Map<String, Lease> leases = new ConcurrentHashMap<>();
+   private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
+@@ -76,6 +79,17 @@ public class EgressProxy implements AutoCloseable {
+       Duration connectTimeout,
+       Duration headTimeout,
+       int maxConnections) {
++    this(resolver, connector, connectTimeout, headTimeout, maxConnections, IDLE_TIMEOUT);
++  }
++
++  EgressProxy(
++      HostResolver resolver,
++      UpstreamConnector connector,
++      Duration connectTimeout,
++      Duration headTimeout,
++      int maxConnections,
++      Duration idleTimeout) {
++    this.idleTimeout = idleTimeout;
+     this.resolver = resolver;
+     this.connector = connector;
+     this.connectTimeout = connectTimeout;
+@@ -469,24 +483,28 @@ public class EgressProxy implements AutoCloseable {
+     }
+   }
+ 
+-  /** Copies both ways until either side ends, then closes both. */
+-  private static void pump(
+-      Lease lease, Socket client, InputStream in, OutputStream out, Socket upstream) {
++  /**
++   * Copies both ways until either side ends, then closes both. After the client half-closes, the
++   * upstream may stay silent for at most the idle timeout; every chunk from it restarts the clock.
++   */
++  private void pump(Lease lease, Socket client, InputStream in, OutputStream out, Socket upstream) {
+     try {
+       InputStream fromUpstream = upstream.getInputStream();
+       OutputStream toUpstream = upstream.getOutputStream();
++      AtomicLong lastDown = new AtomicLong(System.nanoTime());
+       Thread down =
+           Thread.ofVirtual()
+               .name("egress-down")
+               .start(() -> {
+-                copy(fromUpstream, out);
++                copy(fromUpstream, out, lastDown);
+                 closeQuietly(client);
+                 closeQuietly(upstream);
+               });
+-      copy(in, toUpstream);
++      copy(in, toUpstream, null);
+       // The client has nothing more to send; the answer may still be on its way.
+       upstream.shutdownOutput();
+-      down.join();
++      lastDown.accumulateAndGet(System.nanoTime(), Math::max);
++      awaitDown(down, lastDown);
+     } catch (IOException ignored) {
+       // upstream already closed: fall through to the close
+     } catch (InterruptedException e) {
+@@ -498,11 +516,27 @@ public class EgressProxy implements AutoCloseable {
+     }
+   }
+ 
+-  private static void copy(InputStream from, OutputStream to) {
++  /** Waits until {@code down} ends or the upstream has been silent for the idle timeout. */
++  private void awaitDown(Thread down, AtomicLong lastDown) throws InterruptedException {
++    long idleNanos = idleTimeout.toNanos();
++    while (down.isAlive()) {
++      long remaining = idleNanos - (System.nanoTime() - lastDown.get());
++      if (remaining <= 0) {
++        LOG.debug("Closing a half-closed tunnel after the idle timeout");
++        return;
++      }
++      down.join(Duration.ofNanos(remaining));
++    }
++  }
++
++  private static void copy(InputStream from, OutputStream to, AtomicLong lastRead) {
+     byte[] buffer = new byte[BUFFER_BYTES];
+     try {
+       int n;
+       while ((n = from.read(buffer)) >= 0) {
++        if (lastRead != null) {
++          lastRead.set(System.nanoTime());
++        }
+         to.write(buffer, 0, n);
+         to.flush();
+       }
+diff --git a/src/test/java/com/video2podcast/media/EgressProxyTest.java b/src/test/java/com/video2podcast/media/EgressProxyTest.java
+index badd217..0b1f6ff 100644
+--- a/src/test/java/com/video2podcast/media/EgressProxyTest.java
++++ b/src/test/java/com/video2podcast/media/EgressProxyTest.java
+@@ -2,6 +2,7 @@ package com.video2podcast.media;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
+ import static org.assertj.core.api.Assertions.assertThatThrownBy;
++import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+ 
+ import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
+@@ -808,6 +809,88 @@ class EgressProxyTest {
+     }
+   }
+ 
++  // ---- idle timeout after a half-close (TD21) ----
++
++  @Test
++  void anIdleUpstreamAfterAClientHalfCloseIsClosedAndTheSlotIsFreed() throws Exception {
++    upstreamHandler =
++        socket -> {
++          try (socket) {
++            // silent and open: sees the half-close but neither answers nor closes
++            socket.getInputStream().transferTo(OutputStream.nullOutputStream());
++            Thread.sleep(10_000);
++          } catch (IOException | InterruptedException e) {
++            // test ended
++          }
++        };
++    Duration idle = Duration.ofMillis(300);
++    try (EgressProxy small =
++        new EgressProxy(
++            this::answer,
++            this::toUpstream,
++            Duration.ofSeconds(1),
++            Duration.ofSeconds(5),
++            1,
++            idle)) {
++      small.start();
++      EgressProxy.Lease smallLease = small.open();
++      try (Socket first = new Socket(LOOPBACK, small.port())) {
++        first.setSoTimeout(5000);
++        send(first, connectHead("public.test:443", auth(smallLease)) + "\r\n\r\n");
++        assertThat(status(readHead(first.getInputStream()))).startsWith("HTTP/1.1 200");
++        long halfClosed = System.nanoTime();
++        first.shutdownOutput();
++        assertTimeoutPreemptively(
++            Duration.ofSeconds(5), () -> assertThat(first.getInputStream().read()).isEqualTo(-1));
++        assertThat(Duration.ofNanos(System.nanoTime() - halfClosed)).isGreaterThanOrEqualTo(idle);
++        // max = 1: the slot is free again, so a new tunnel is not refused.
++        try (Socket second = new Socket(LOOPBACK, small.port())) {
++          second.setSoTimeout(5000);
++          send(second, connectHead("public.test:443", auth(smallLease)) + "\r\n\r\n");
++          assertThat(status(readHead(second.getInputStream()))).startsWith("HTTP/1.1 200");
++        }
++      }
++    }
++  }
++
++  @Test
++  void anUpstreamThatKeepsAnsweringAfterAClientHalfCloseIsNotCut() throws Exception {
++    Duration idle = Duration.ofMillis(300);
++    int chunks = 9;
++    upstreamHandler =
++        socket -> {
++          try (socket) {
++            socket.getInputStream().read();
++            for (int i = 0; i < chunks; i++) {
++              Thread.sleep(idle.toMillis() / 3);
++              socket.getOutputStream().write('x');
++              socket.getOutputStream().flush();
++            }
++          } catch (IOException | InterruptedException e) {
++            // test ended
++          }
++        };
++    try (EgressProxy slow =
++        new EgressProxy(
++            this::answer,
++            this::toUpstream,
++            Duration.ofSeconds(1),
++            Duration.ofSeconds(5),
++            4,
++            idle)) {
++      slow.start();
++      EgressProxy.Lease slowLease = slow.open();
++      try (Socket socket = new Socket(LOOPBACK, slow.port())) {
++        socket.setSoTimeout(5000);
++        send(socket, connectHead("public.test:443", auth(slowLease)) + "\r\n\r\n");
++        assertThat(status(readHead(socket.getInputStream()))).startsWith("HTTP/1.1 200");
++        send(socket, "go");
++        socket.shutdownOutput();
++        assertThat(socket.getInputStream().readAllBytes()).hasSize(chunks);
++      }
++    }
++  }
++
+   @Test
+   void readTimeoutsAreSocketTimeoutExceptions() {
+     assertThat(new SocketTimeoutException()).isInstanceOf(IOException.class);
