@@ -400,3 +400,66 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Verify: `./mvnw verify -Dno-it`, `./mvnw clean verify`, `./mvnw verify -Pmutation -Dno-it`.
   - Depends on: TD12
   - Files: `pom.xml`, `application.yml`, `summary/OllamaLlmClient.java`, `summary/OllamaLlmClientTest.java`, `docs/decisions.md`
+
+- [ ] **TD14 [security]: Block internal addresses after DNS resolution and on redirects** (M)
+  - Why: review 2026-11-26, finding 1. `UrlValidator` checks only how the host is written, so `169.254.169.254.nip.io` passes, and yt-dlp follows redirects to internal hosts. Some internal ranges are not blocked (`0.0.0.0/8`, `198.18.0.0/15`, multicast, `240.0.0.0/4`).
+  - Acceptance:
+    - A link whose host resolves to a loopback, private, link-local, CGNAT or other non-public address is refused with the existing "unsupported link" message before yt-dlp runs. Every resolved address is checked.
+    - A redirect from a public URL to an internal address does not reach the internal host (the Architect chooses how: yt-dlp options, a filtering proxy or a pre-resolved check).
+    - The blocked ranges are listed in `docs/decisions.md`. Existing valid links keep working.
+  - Verify: `./mvnw verify` (unit tests per range and for DNS names; functional test for a redirect to 127.0.0.1).
+  - Depends on: T8
+  - Files: `media/UrlValidator.java`, `media/YtDlpClient.java`, `docs/decisions.md`, tests
+
+- [ ] **TD15 [security]: No user links in yt-dlp error logs** (S)
+  - Why: review 2026-11-26, finding 2. `YtDlpClient` logs up to 2000 characters of yt-dlp stderr at WARN, which usually contains the URL. The rest of the code never logs links.
+  - Acceptance:
+    - URLs (http/https) and the submitted link are masked in every logged yt-dlp output; the error reason stays readable (TD7 keeps working).
+    - No other log line prints a user link (checked by a test over the logged output of the failure scenarios).
+  - Verify: `./mvnw verify -Dno-it` (unit tests for the masking).
+  - Depends on: TD7
+  - Files: `media/YtDlpClient.java`, tests
+
+- [ ] **TD16 [debt]: Delivery off the update thread, buttons from the current state, audio not behind whole jobs** (M)
+  - Why: review 2026-11-26, findings 4, 5, 7. The transcript upload runs on the single update thread, so all users wait. Button edits use a stale job snapshot, so parallel audio and transcript deliveries can leave "Preparing audio…" or "Sending transcript…" for good. The audio send waits in the job queue behind whole videos, and a restart in that window loses it silently.
+  - Acceptance:
+    - Uploads run on their own executor; links, taps and Approve/Deny are answered while an upload is in progress.
+    - Every button edit is built from the current job record, and edits for one job are applied in order; a delivered file never shows its button again, and no button stays in "Preparing…"/"Sending…" after the send ended.
+    - An audio tap does not wait for a running video job. After a restart, a send that was in progress is released and the button is available again.
+  - Verify: `./mvnw verify` (unit tests for ordering; functional tests for a slow upload and for both buttons tapped at once).
+  - Depends on: T12, T13, T14
+  - Files: `bot/DeliveryCallbackHandler.java`, `job/*` (delivery claim, restart recovery), config, tests
+
+- [ ] **TD17 [debt]: One yt-dlp call with a file size limit** (M)
+  - Why: review 2026-11-26, findings 8, 9. yt-dlp runs twice per job (metadata, then download), and nothing limits the download size, so a source with no audio-only format can fill the disk.
+  - Acceptance:
+    - One yt-dlp run per job: the 3-hour limit is still enforced before anything is downloaded (for example `--match-filter`), and the metadata comes from the same run.
+    - Downloads are limited by a configurable size (`MAX_DOWNLOAD_SIZE`, default 2 GB); a bigger source fails with a clear message and its files are removed.
+    - All existing failure messages (private, too long, unsupported) stay.
+  - Verify: `./mvnw verify` (fake `ProcessRunner` checks the single call and its arguments; functional test for the size limit).
+  - Depends on: T8, TD5, TD7
+  - Files: `media/YtDlpClient.java`, `job/PipelineService.java`, `config/*`, `docs/host-setup.md`, tests
+
+- [ ] **TD18 [debt]: Chunks straight from the source in one ffmpeg run** (S)
+  - Why: review 2026-11-26, finding 10. The source becomes one full WAV, which is then copied into chunks: about 690 MB of extra disk for a 3-hour video.
+  - Acceptance: one ffmpeg command writes the 16 kHz mono WAV chunks directly from the source; no full-length WAV is written. Chunk length, naming and transcript results stay the same.
+  - Verify: `./mvnw verify` (chunk arguments in unit tests; existing transcription scenarios pass).
+  - Depends on: T8
+  - Files: `media/Ffmpeg*`, `media/ChunkSplitter.java`, `job/PipelineService.java`, tests
+
+- [ ] **TD19 [debt]: Limit pending access requests** (S)
+  - Why: review 2026-11-26, finding 3. Every new account's `/start` adds a stored request and a message to the owner; the rate limit is per user only.
+  - Acceptance: at most `MAX_PENDING_REQUESTS` (default 20) pending requests. Beyond it a new user gets "Too many access requests right now, please try again later.", nothing is stored and the owner gets no message (owner, 2026-11-26).
+  - Verify: `./mvnw verify` (unit test for the limit; functional test for the reply).
+  - Depends on: T4, T6
+  - Files: `access/AccessService.java`, `bot` (reply), config, tests
+
+- [ ] **TD20 [debt]: Find and fix flaky tests** (S)
+  - Why: in TD13 the first mutation run stopped on "1 tests did not pass without mutation" (PIT did not name the test; `JobQueueTest` printed a "boom" stack trace). In T19 the T9 scenario "Each attempt receives a fresh answer wait" timed out once while two Maven runs overlapped, and passed alone.
+  - Acceptance:
+    - The test that failed PIT's baseline is identified (repeated `./mvnw verify -Pmutation -Dno-it` and repeated unit runs) and fixed, or shown to be caused by parallel runs.
+    - Time-based waits in functional tests that fail under CPU load are made independent of machine speed, or the cause is recorded in `docs/decisions.md`.
+    - Five mutation runs and three full `./mvnw verify` runs in a row pass.
+  - Verify: the runs above, recorded in `tasks/TD20/evidence.md`.
+  - Depends on: TD2, TD6, T19
+  - Files: `src/test`, `src/it` (Tester), `pom.xml` if needed
