@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +44,7 @@ public class EgressProxy implements AutoCloseable {
 
   static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
   static final Duration HEAD_TIMEOUT = Duration.ofSeconds(10);
+  static final Duration IDLE_TIMEOUT = Duration.ofSeconds(30);
   static final int MAX_CONNECTIONS_PER_LEASE = 64;
   private static final int MAX_HEAD_BYTES = 16 * 1024;
   private static final int BUFFER_BYTES = 16 * 1024;
@@ -60,6 +62,7 @@ public class EgressProxy implements AutoCloseable {
   private final Duration connectTimeout;
   private final Duration headTimeout;
   private final int maxConnections;
+  private final Duration idleTimeout;
   private final SecureRandom random = new SecureRandom();
   private final Map<String, Lease> leases = new ConcurrentHashMap<>();
   private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
@@ -76,6 +79,17 @@ public class EgressProxy implements AutoCloseable {
       Duration connectTimeout,
       Duration headTimeout,
       int maxConnections) {
+    this(resolver, connector, connectTimeout, headTimeout, maxConnections, IDLE_TIMEOUT);
+  }
+
+  EgressProxy(
+      HostResolver resolver,
+      UpstreamConnector connector,
+      Duration connectTimeout,
+      Duration headTimeout,
+      int maxConnections,
+      Duration idleTimeout) {
+    this.idleTimeout = idleTimeout;
     this.resolver = resolver;
     this.connector = connector;
     this.connectTimeout = connectTimeout;
@@ -469,24 +483,28 @@ public class EgressProxy implements AutoCloseable {
     }
   }
 
-  /** Copies both ways until either side ends, then closes both. */
-  private static void pump(
-      Lease lease, Socket client, InputStream in, OutputStream out, Socket upstream) {
+  /**
+   * Copies both ways until either side ends, then closes both. After the client half-closes, the
+   * upstream may stay silent for at most the idle timeout; every chunk from it restarts the clock.
+   */
+  private void pump(Lease lease, Socket client, InputStream in, OutputStream out, Socket upstream) {
     try {
       InputStream fromUpstream = upstream.getInputStream();
       OutputStream toUpstream = upstream.getOutputStream();
+      AtomicLong lastDown = new AtomicLong(System.nanoTime());
       Thread down =
           Thread.ofVirtual()
               .name("egress-down")
               .start(() -> {
-                copy(fromUpstream, out);
+                copy(fromUpstream, out, lastDown);
                 closeQuietly(client);
                 closeQuietly(upstream);
               });
-      copy(in, toUpstream);
+      copy(in, toUpstream, null);
       // The client has nothing more to send; the answer may still be on its way.
       upstream.shutdownOutput();
-      down.join();
+      lastDown.accumulateAndGet(System.nanoTime(), Math::max);
+      awaitDown(down, lastDown);
     } catch (IOException ignored) {
       // upstream already closed: fall through to the close
     } catch (InterruptedException e) {
@@ -498,11 +516,27 @@ public class EgressProxy implements AutoCloseable {
     }
   }
 
-  private static void copy(InputStream from, OutputStream to) {
+  /** Waits until {@code down} ends or the upstream has been silent for the idle timeout. */
+  private void awaitDown(Thread down, AtomicLong lastDown) throws InterruptedException {
+    long idleNanos = idleTimeout.toNanos();
+    while (down.isAlive()) {
+      long remaining = idleNanos - (System.nanoTime() - lastDown.get());
+      if (remaining <= 0) {
+        LOG.debug("Closing a half-closed tunnel after the idle timeout");
+        return;
+      }
+      down.join(Duration.ofNanos(remaining));
+    }
+  }
+
+  private static void copy(InputStream from, OutputStream to, AtomicLong lastRead) {
     byte[] buffer = new byte[BUFFER_BYTES];
     try {
       int n;
       while ((n = from.read(buffer)) >= 0) {
+        if (lastRead != null) {
+          lastRead.set(System.nanoTime());
+        }
         to.write(buffer, 0, n);
         to.flush();
       }

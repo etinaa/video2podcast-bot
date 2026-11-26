@@ -2,6 +2,7 @@ package com.video2podcast.media;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -804,6 +805,88 @@ class EgressProxyTest {
         send(socket, "ping");
         assertThat(new String(socket.getInputStream().readNBytes(4), StandardCharsets.ISO_8859_1))
             .isEqualTo("ping");
+      }
+    }
+  }
+
+  // ---- idle timeout after a half-close (TD21) ----
+
+  @Test
+  void anIdleUpstreamAfterAClientHalfCloseIsClosedAndTheSlotIsFreed() throws Exception {
+    upstreamHandler =
+        socket -> {
+          try (socket) {
+            // silent and open: sees the half-close but neither answers nor closes
+            socket.getInputStream().transferTo(OutputStream.nullOutputStream());
+            Thread.sleep(10_000);
+          } catch (IOException | InterruptedException e) {
+            // test ended
+          }
+        };
+    Duration idle = Duration.ofMillis(300);
+    try (EgressProxy small =
+        new EgressProxy(
+            this::answer,
+            this::toUpstream,
+            Duration.ofSeconds(1),
+            Duration.ofSeconds(5),
+            1,
+            idle)) {
+      small.start();
+      EgressProxy.Lease smallLease = small.open();
+      try (Socket first = new Socket(LOOPBACK, small.port())) {
+        first.setSoTimeout(5000);
+        send(first, connectHead("public.test:443", auth(smallLease)) + "\r\n\r\n");
+        assertThat(status(readHead(first.getInputStream()))).startsWith("HTTP/1.1 200");
+        long halfClosed = System.nanoTime();
+        first.shutdownOutput();
+        assertTimeoutPreemptively(
+            Duration.ofSeconds(5), () -> assertThat(first.getInputStream().read()).isEqualTo(-1));
+        assertThat(Duration.ofNanos(System.nanoTime() - halfClosed)).isGreaterThanOrEqualTo(idle);
+        // max = 1: the slot is free again, so a new tunnel is not refused.
+        try (Socket second = new Socket(LOOPBACK, small.port())) {
+          second.setSoTimeout(5000);
+          send(second, connectHead("public.test:443", auth(smallLease)) + "\r\n\r\n");
+          assertThat(status(readHead(second.getInputStream()))).startsWith("HTTP/1.1 200");
+        }
+      }
+    }
+  }
+
+  @Test
+  void anUpstreamThatKeepsAnsweringAfterAClientHalfCloseIsNotCut() throws Exception {
+    Duration idle = Duration.ofMillis(300);
+    int chunks = 9;
+    upstreamHandler =
+        socket -> {
+          try (socket) {
+            socket.getInputStream().read();
+            for (int i = 0; i < chunks; i++) {
+              Thread.sleep(idle.toMillis() / 3);
+              socket.getOutputStream().write('x');
+              socket.getOutputStream().flush();
+            }
+          } catch (IOException | InterruptedException e) {
+            // test ended
+          }
+        };
+    try (EgressProxy slow =
+        new EgressProxy(
+            this::answer,
+            this::toUpstream,
+            Duration.ofSeconds(1),
+            Duration.ofSeconds(5),
+            4,
+            idle)) {
+      slow.start();
+      EgressProxy.Lease slowLease = slow.open();
+      try (Socket socket = new Socket(LOOPBACK, slow.port())) {
+        socket.setSoTimeout(5000);
+        send(socket, connectHead("public.test:443", auth(slowLease)) + "\r\n\r\n");
+        assertThat(status(readHead(socket.getInputStream()))).startsWith("HTTP/1.1 200");
+        send(socket, "go");
+        socket.shutdownOutput();
+        assertThat(socket.getInputStream().readAllBytes()).hasSize(chunks);
       }
     }
   }
