@@ -1,0 +1,897 @@
+diff --git a/src/it/java/com/video2podcast/functional/AudioSupport.java b/src/it/java/com/video2podcast/functional/AudioSupport.java
+index ccedee5..4983439 100644
+--- a/src/it/java/com/video2podcast/functional/AudioSupport.java
++++ b/src/it/java/com/video2podcast/functional/AudioSupport.java
+@@ -165,7 +165,7 @@ final class AudioSupport implements AutoCloseable {
+     try {
+       var args = new ArrayList<>(original);
+       if (args.getFirst().equals("yt-dlp")) {
+-        args.addAll(1, List.of("--proxy", media.baseUrl(), "--ignore-config"));
++        args.add(1, "--ignore-config");
+       }
+       boolean delivery = args.getFirst().equals("ffmpeg") && args.getLast().endsWith("out.m4a");
+       if (delivery) {
+diff --git a/src/it/java/com/video2podcast/functional/EgressGuardIT.java b/src/it/java/com/video2podcast/functional/EgressGuardIT.java
+new file mode 100644
+index 0000000..4a1a877
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/EgressGuardIT.java
+@@ -0,0 +1,296 @@
++package com.video2podcast.functional;
++
++import static com.github.tomakehurst.wiremock.client.WireMock.*;
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++
++import com.video2podcast.job.JobFailure;
++import com.video2podcast.media.YtDlpClient;
++import java.net.InetAddress;
++import java.nio.file.Files;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.CsvSource;
++import org.junit.jupiter.params.provider.ValueSource;
++
++/** TD14 acceptance through Telegram, real Spring wiring and the real connect-time guard. */
++class EgressGuardIT {
++  @ParameterizedTest
++  @ValueSource(
++      strings = {
++        "127.0.0.1",
++        "10.1.2.3",
++        "::1",
++        "93.184.216.34,127.0.0.1",
++        "127.0.0.1,93.184.216.34"
++      })
++  void internalDnsAnswerIsRejectedBeforeAnyProcessRuns(String answer) throws Exception {
++    try (var world = new PipelineWorld()) {
++      world.begin();
++      InetAddress[] addresses =
++          java.util.Arrays.stream(answer.split(","))
++              .map(EgressGuardIT::literal)
++              .toArray(InetAddress[]::new);
++      world.resolver = host -> addresses;
++      world.fake = true;
++
++      world.send("http://internal.test/video");
++
++      assertThat(world.finishOne().text()).isEqualTo("Failed.");
++      world.reply("This link is not a supported video.");
++      assertThat(world.commands).isEmpty();
++      assertThat(world.dirs()).isEmpty();
++      assertThat(world.service("whisper")).isEmpty();
++      assertThat(world.service("ollama")).isEmpty();
++      world.noUploads();
++    }
++  }
++
++  @ParameterizedTest
++  @CsvSource({"metadata,true", "metadata,false", "download,true", "download,false"})
++  void publicRedirectCannotReachInternalServer(String stage, boolean literalAddress)
++      throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      var internal = WireMocks.scenarioServer();
++      try {
++        internal.stubFor(any(anyUrl()).willReturn(ok("must never arrive")));
++        world.networkStage = stage;
++        world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
++        world.answer("internal.test", new InetAddress[] {EgressWorld.INTERNAL});
++        world.followRedirect = true;
++        world.pipeline.proxy.stubFor(
++            get(urlEqualTo("/video"))
++                .willReturn(
++                    aResponse()
++                        .withStatus(302)
++                        .withHeader(
++                            "Location",
++                            "http://"
++                                + (literalAddress ? "127.0.0.1" : "internal.test")
++                                + ":"
++                                + internal.port()
++                                + "/secret")));
++
++        world.pipeline.send("http://public.test/video");
++
++        world.unsupported();
++        assertThat(world.responses)
++            .extracting(EgressHttp.Response::status)
++            .containsExactly(302, 403);
++        assertThat(world.responses.getLast().header("X-Egress-Blocked")).isEqualTo("loopback");
++        assertThat(world.connections).containsExactly(EgressWorld.PUBLIC);
++        assertThat(world.lookups("internal.test")).isEqualTo(literalAddress ? 0 : 1);
++        assertThat(internal.getAllServeEvents()).isEmpty();
++        if (world.partial != null) assertThat(world.partial).doesNotExist();
++      } finally {
++        internal.stop();
++      }
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(strings = {"metadata", "download"})
++  void reboundNameIsBlockedAtConnectTime(String stage) throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.networkStage = stage;
++      InetAddress[] publicAnswer = {EgressWorld.PUBLIC};
++      InetAddress[] internalAnswer = {EgressWorld.INTERNAL};
++      if (stage.equals("metadata")) world.answer("rebind.test", publicAnswer, internalAnswer);
++      else world.answer("rebind.test", publicAnswer, publicAnswer, internalAnswer);
++
++      world.pipeline.send("http://rebind.test/video");
++
++      world.unsupported();
++      assertThat(world.responses).extracting(EgressHttp.Response::status).containsExactly(403);
++      assertThat(world.connections).isEmpty();
++      assertThat(world.lookups("rebind.test")).isEqualTo(stage.equals("metadata") ? 2 : 3);
++    }
++  }
++
++  @ParameterizedTest
++  @CsvSource({
++    "metadata,exit0",
++    "metadata,exit1",
++    "metadata,timeout",
++    "metadata,failed",
++    "download,exit0",
++    "download,exit1",
++    "download,timeout",
++    "download,failed"
++  })
++  void blockedCdnOverridesEveryRunnerOutcomeAndDeletesFiles(String stage, String outcome)
++      throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.networkStage = stage;
++      world.mediaUrl = "http://cdn.test/media";
++      world.outcome = outcome;
++      world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
++      world.answer("cdn.test", new InetAddress[] {EgressWorld.INTERNAL});
++
++      world.pipeline.send("http://public.test/video");
++
++      world.unsupported();
++      assertThat(world.responses).extracting(EgressHttp.Response::status).containsExactly(403);
++      assertThat(world.connections).isEmpty();
++      if (stage.equals("download")) assertThat(world.partial).isNotNull().doesNotExist();
++    }
++  }
++
++  @Test
++  void initialInternalAnswerIsRejectedWithoutTryingTheLaterPublicAnswer() throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.answer(
++          "rebind.test",
++          new InetAddress[] {EgressWorld.INTERNAL},
++          new InetAddress[] {EgressWorld.PUBLIC});
++
++      world.pipeline.send("http://rebind.test/video");
++
++      world.unsupported();
++      assertThat(world.lookups("rebind.test")).isEqualTo(1);
++      assertThat(world.pipeline.commands).isEmpty();
++      assertThat(world.connections).isEmpty();
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(strings = {"exit0", "exit1", "timeout", "failed"})
++  void blockedDownloadRemovesPartialFilesBeforeReturningToItsCaller(String outcome)
++      throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.networkStage = "download";
++      world.outcome = outcome;
++      world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
++      world.answer("cdn.test", new InetAddress[] {EgressWorld.INTERNAL});
++      world.mediaUrl = "http://cdn.test/media";
++      var directory = Files.createDirectory(world.pipeline.root.resolve("direct-download"));
++      world.pipeline.start();
++
++      assertThatThrownBy(() ->
++              world
++                  .pipeline
++                  .context
++                  .getBean(YtDlpClient.class)
++                  .downloadAudio("http://public.test/video", directory))
++          .isInstanceOfSatisfying(
++              JobFailure.class,
++              failure -> assertThat(failure.kind()).isEqualTo(JobFailure.Kind.UNSUPPORTED));
++
++      assertThat(world.partial).isNotNull().doesNotExist();
++      try (var files = Files.list(directory)) {
++        assertThat(files.toList()).isEmpty();
++      }
++      assertThat(world.responses).extracting(EgressHttp.Response::status).containsExactly(403);
++      assertThat(world.connections).isEmpty();
++    }
++  }
++
++  @Test
++  void answerChangingAfterProxyLookupCannotChangeTheConnectedAddress() throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.answer(
++          "public.test",
++          new InetAddress[] {EgressWorld.PUBLIC},
++          new InetAddress[] {EgressWorld.PUBLIC},
++          new InetAddress[] {EgressWorld.INTERNAL});
++      world.outcome = "exit0";
++      world.pipeline.proxy.stubFor(get(urlEqualTo("/video")).willReturn(ok("checked destination")));
++      world.pipeline.start();
++
++      var metadata =
++          world
++              .pipeline
++              .context
++              .getBean(YtDlpClient.class)
++              .fetchMetadata("http://public.test/video");
++
++      assertThat(metadata.title()).isEqualTo("Example talk");
++      assertThat(world.lookups("public.test")).isEqualTo(2);
++      assertThat(world.connections).containsExactly(EgressWorld.PUBLIC);
++      assertThat(world.responses).extracting(EgressHttp.Response::status).containsExactly(200);
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(strings = {"timeout", "failed"})
++  void runnerFailureWithoutABlockKeepsItsExistingMessage(String outcome) throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
++      world.pipeline.proxy.stubFor(get(urlEqualTo("/video")).willReturn(ok("public")));
++      world.outcome = outcome;
++
++      world.pipeline.send("http://public.test/video");
++
++      assertThat(world.pipeline.finishOne().text()).isEqualTo("Failed.");
++      world.pipeline.reply(
++          outcome.equals("timeout")
++              ? "Processing took too long and was stopped."
++              : "Could not process this video. Please try again later.");
++      assertThat(world.responses).extracting(EgressHttp.Response::status).containsExactly(200);
++      assertThat(world.pipeline.dirs()).isEmpty();
++      world.pipeline.noUploads();
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void dnsFailureOrEmptyAnswerIsAnOrdinaryFailure(boolean empty) throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      if (empty) world.answer("missing.test", new InetAddress[0]);
++
++      world.pipeline.send("http://missing.test/video");
++
++      assertThat(world.pipeline.finishOne().text()).isEqualTo("Failed.");
++      world.pipeline.reply("Could not process this video. Please try again later.");
++      assertThat(world.responses).extracting(EgressHttp.Response::status).containsExactly(502);
++      assertThat(world.connections).isEmpty();
++      assertThat(world.pipeline.dirs()).isEmpty();
++      world.pipeline.noUploads();
++    }
++  }
++
++  @Test
++  void publicLinkStillProducesSummaryWithBothGuardedCommands() throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
++      world.pipeline.proxy.stubFor(get(urlEqualTo("/video")).willReturn(ok("public")));
++      world.outcome = "exit0";
++
++      world.pipeline.send("http://public.test/video");
++
++      assertThat(world.pipeline.finishOne().text()).isEqualTo("Done.");
++      assertThat(world.pipeline.summaryText()).contains("Example talk");
++      var commands =
++          world.pipeline.commands.stream().filter(c -> c.getFirst().equals("yt-dlp")).toList();
++      assertThat(commands)
++          .hasSize(2)
++          .allSatisfy(args -> {
++            assertThat(args).containsSubsequence("--downloader", "native", "--hls-prefer-native");
++            assertThat(args.get(args.indexOf("--proxy") + 1)).startsWith("http://egress:");
++          });
++      var download = commands.getLast();
++      assertThat(download).containsSubsequence("--match-filter", "!is_live");
++      String filter = "[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']";
++      assertThat(download.get(download.indexOf("-f") + 1))
++          .isEqualTo("bestaudio[ext=m4a]" + filter + "/bestaudio" + filter + "/best" + filter);
++      world.pipeline.noUploads();
++    }
++  }
++
++  static InetAddress literal(String text) {
++    try {
++      return InetAddress.getByName(text);
++    } catch (java.net.UnknownHostException e) {
++      throw new AssertionError(e);
++    }
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/EgressHttp.java b/src/it/java/com/video2podcast/functional/EgressHttp.java
+new file mode 100644
+index 0000000..0722f7d
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/EgressHttp.java
+@@ -0,0 +1,85 @@
++package com.video2podcast.functional;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.net.InetSocketAddress;
++import java.net.Socket;
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.util.Base64;
++
++/** Minimal HTTP/1.1 client: no ambient proxy settings, DNS, redirects or credential retries. */
++final class EgressHttp {
++  private EgressHttp() {}
++
++  static Socket connect(String proxyUrl) throws IOException {
++    URI proxy = URI.create(proxyUrl);
++    Socket socket = new Socket();
++    socket.connect(new InetSocketAddress("127.0.0.1", proxy.getPort()), 3000);
++    socket.setSoTimeout(5000);
++    return socket;
++  }
++
++  static String authorization(String proxyUrl) {
++    return "Basic "
++        + Base64.getEncoder()
++            .encodeToString(URI.create(proxyUrl).getUserInfo().getBytes(StandardCharsets.UTF_8));
++  }
++
++  static Response get(String proxyUrl, String target) throws IOException {
++    return request(proxyUrl, "GET", target, new byte[0], authorization(proxyUrl));
++  }
++
++  static Response request(String proxyUrl, String method, String target, byte[] body, String auth)
++      throws IOException {
++    try (Socket socket = connect(proxyUrl)) {
++      String host = target.startsWith("http://") ? URI.create(target).getRawAuthority() : target;
++      String head =
++          method
++              + " "
++              + target
++              + " HTTP/1.1\r\nHost: "
++              + host
++              + "\r\n"
++              + (auth == null ? "" : "Proxy-Authorization: " + auth + "\r\n")
++              + "Proxy-Connection: keep-alive\r\nConnection: close\r\nContent-Length: "
++              + body.length
++              + "\r\n\r\n";
++      socket.getOutputStream().write(head.getBytes(StandardCharsets.ISO_8859_1));
++      socket.getOutputStream().write(body);
++      socket.getOutputStream().flush();
++      return read(socket.getInputStream());
++    }
++  }
++
++  static String readHead(InputStream input) throws IOException {
++    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++    int ending = 0;
++    while (bytes.size() < 32 * 1024) {
++      int b = input.read();
++      if (b < 0) throw new IOException("EOF before complete HTTP response head");
++      bytes.write(b);
++      ending = (ending << 8) | b;
++      if (ending == 0x0d0a0d0a) {
++        return bytes.toString(StandardCharsets.ISO_8859_1);
++      }
++    }
++    throw new IOException("Oversized response head");
++  }
++
++  static Response read(InputStream input) throws IOException {
++    String head = readHead(input);
++    return new Response(Integer.parseInt(head.split(" ")[1]), head, input.readAllBytes());
++  }
++
++  record Response(int status, String head, byte[] body) {
++    String header(String name) {
++      return head.lines()
++          .filter(line -> line.regionMatches(true, 0, name + ":", 0, name.length() + 1))
++          .map(line -> line.substring(line.indexOf(':') + 1).trim())
++          .findFirst()
++          .orElse("");
++    }
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/EgressProtocolIT.java b/src/it/java/com/video2podcast/functional/EgressProtocolIT.java
+new file mode 100644
+index 0000000..870ed89
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/EgressProtocolIT.java
+@@ -0,0 +1,182 @@
++package com.video2podcast.functional;
++
++import static com.github.tomakehurst.wiremock.client.WireMock.*;
++import static org.assertj.core.api.Assertions.assertThat;
++
++import com.video2podcast.media.EgressProxy;
++import java.net.InetAddress;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
++
++/** Protocol and lease boundaries against the application-owned real proxy and local upstream. */
++class EgressProtocolIT {
++  @Test
++  void httpBodyIsForwardedUnchangedWithoutLeakingProxyCredentials() throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
++      byte[] body = {0, 1, 2, 13, 10, (byte) 255};
++      byte[] reply = "upstream reply".getBytes(StandardCharsets.UTF_8);
++      world.pipeline.proxy.stubFor(
++          post(urlEqualTo("/upload?part=1")).willReturn(aResponse().withBody(reply)));
++      world.pipeline.start();
++      try (var lease = world.pipeline.context.getBean(EgressProxy.class).open()) {
++        var response =
++            EgressHttp.request(
++                lease.proxyUrl(),
++                "POST",
++                "http://public.test/upload?part=1",
++                body,
++                EgressHttp.authorization(lease.proxyUrl()));
++
++        assertThat(response.status()).isEqualTo(200);
++        assertThat(response.body()).isEqualTo(reply);
++        assertThat(lease.blocked()).isFalse();
++        var requests = world.pipeline.proxy.getAllServeEvents();
++        assertThat(requests).hasSize(1);
++        var received = requests.getFirst().getRequest();
++        assertThat(received.getUrl()).isEqualTo("/upload?part=1");
++        assertThat(received.getBody()).isEqualTo(body);
++        assertThat(received.getHeader("Host")).isEqualTo("public.test");
++        assertThat(received.getHeader("Connection")).isEqualTo("close");
++        assertThat(received.containsHeader("Proxy-Authorization")).isFalse();
++        assertThat(received.containsHeader("Proxy-Connection")).isFalse();
++        assertThat(world.connections).containsExactly(EgressWorld.PUBLIC);
++        assertThat(world.lookups("public.test")).isEqualTo(1);
++      }
++    }
++  }
++
++  @Test
++  void connectTunnelCarriesBytesToTheCheckedAddress() throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
++      world.pipeline.proxy.stubFor(get(urlEqualTo("/tunnel")).willReturn(ok("tunnel bytes")));
++      world.pipeline.start();
++      try (var lease = world.pipeline.context.getBean(EgressProxy.class).open();
++          Socket socket = EgressHttp.connect(lease.proxyUrl())) {
++        String connect =
++            "CONNECT public.test:443 HTTP/1.1\r\nHost: public.test:443\r\n"
++                + "Proxy-Authorization: "
++                + EgressHttp.authorization(lease.proxyUrl())
++                + "\r\n\r\n";
++        socket.getOutputStream().write(connect.getBytes(StandardCharsets.ISO_8859_1));
++        socket.getOutputStream().flush();
++        assertThat(EgressHttp.readHead(socket.getInputStream())).startsWith("HTTP/1.1 200 ");
++        socket
++            .getOutputStream()
++            .write(
++                "GET /tunnel HTTP/1.1\r\nHost: public.test\r\nConnection: close\r\n\r\n"
++                    .getBytes(StandardCharsets.ISO_8859_1));
++        socket.getOutputStream().flush();
++
++        var response = EgressHttp.read(socket.getInputStream());
++
++        assertThat(response.status()).isEqualTo(200);
++        assertThat(new String(response.body(), StandardCharsets.UTF_8)).isEqualTo("tunnel bytes");
++        assertThat(world.connections).containsExactly(EgressWorld.PUBLIC);
++        assertThat(world.lookups("public.test")).isEqualTo(1);
++        assertThat(lease.blocked()).isFalse();
++      }
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(strings = {"missing", "wrong", "closed"})
++  void invalidCredentialsAreRejectedBeforeDnsOrConnection(String mode) throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.pipeline.start();
++      try (var lease = world.pipeline.context.getBean(EgressProxy.class).open()) {
++        String proxyUrl = lease.proxyUrl();
++        if (mode.equals("closed")) lease.close();
++        String auth =
++            mode.equals("missing")
++                ? null
++                : mode.equals("wrong")
++                    ? "Basic ZWdyZXNzOndyb25n"
++                    : EgressHttp.authorization(proxyUrl);
++
++        var response =
++            EgressHttp.request(proxyUrl, "GET", "http://internal.test/secret", new byte[0], auth);
++
++        assertThat(response.status()).isEqualTo(407);
++        assertThat(response.header("Proxy-Authenticate")).isEqualTo("Basic realm=\"egress\"");
++        assertThat(world.lookups).isEmpty();
++        assertThat(world.connections).isEmpty();
++        assertThat(lease.blocked()).isFalse();
++      }
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(
++      strings = {"93.184.216.34,127.0.0.1", "127.0.0.1,93.184.216.34", "93.184.216.34,::1"})
++  void mixedAnswersAreCheckedBeforeAnyConnection(String text) throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      InetAddress[] answer =
++          java.util.Arrays.stream(text.split(","))
++              .map(EgressGuardIT::literal)
++              .toArray(InetAddress[]::new);
++      world.answer("mixed.test", answer);
++      world.pipeline.start();
++      try (var lease = world.pipeline.context.getBean(EgressProxy.class).open()) {
++        var response = EgressHttp.get(lease.proxyUrl(), "http://mixed.test/secret");
++
++        assertThat(response.status()).isEqualTo(403);
++        assertThat(lease.blocked()).isTrue();
++        assertThat(world.connections).isEmpty();
++        assertThat(world.lookups("mixed.test")).isEqualTo(1);
++      }
++    }
++  }
++
++  @Test
++  void closingLeaseClosesItsEstablishedTunnel() throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
++      world.pipeline.start();
++      try (var lease = world.pipeline.context.getBean(EgressProxy.class).open();
++          Socket socket = EgressHttp.connect(lease.proxyUrl())) {
++        String request =
++            "CONNECT public.test:443 HTTP/1.1\r\nHost: public.test\r\n"
++                + "Proxy-Authorization: "
++                + EgressHttp.authorization(lease.proxyUrl())
++                + "\r\n\r\n";
++        socket.getOutputStream().write(request.getBytes(StandardCharsets.ISO_8859_1));
++        socket.getOutputStream().flush();
++        assertThat(EgressHttp.readHead(socket.getInputStream())).startsWith("HTTP/1.1 200 ");
++
++        lease.close();
++
++        assertThat(socket.getInputStream().read()).isEqualTo(-1);
++        assertThat(world.connections).containsExactly(EgressWorld.PUBLIC);
++      }
++    }
++  }
++
++  @Test
++  void unavailableProxyFailsWithoutStartingYtDlp() throws Exception {
++    try (var world = new EgressWorld()) {
++      world.pipeline.begin();
++      world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
++      world.pipeline.start();
++      world.pipeline.context.getBean(EgressProxy.class).close();
++
++      world.pipeline.send("http://public.test/video");
++
++      assertThat(world.pipeline.finishOne().text()).isEqualTo("Failed.");
++      world.pipeline.reply("Could not process this video. Please try again later.");
++      assertThat(world.pipeline.commands).isEmpty();
++      assertThat(world.connections).isEmpty();
++      assertThat(world.pipeline.dirs()).isEmpty();
++      world.pipeline.noUploads();
++    }
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/EgressWorld.java b/src/it/java/com/video2podcast/functional/EgressWorld.java
+new file mode 100644
+index 0000000..3bdbdec
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/EgressWorld.java
+@@ -0,0 +1,123 @@
++package com.video2podcast.functional;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import com.video2podcast.job.JobFailure;
++import com.video2podcast.media.ProcessResult;
++import java.io.IOException;
++import java.io.UncheckedIOException;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.Socket;
++import java.net.UnknownHostException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Duration;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.atomic.AtomicInteger;
++
++/** Scenario-owned DNS answers, observed connect destinations and a proxy-aware fake yt-dlp. */
++final class EgressWorld implements AutoCloseable {
++  final PipelineWorld pipeline = new PipelineWorld();
++  static final InetAddress PUBLIC = EgressGuardIT.literal("93.184.216.34");
++  static final InetAddress INTERNAL = EgressGuardIT.literal("127.0.0.1");
++  final List<InetAddress> connections = new CopyOnWriteArrayList<>();
++  final List<EgressHttp.Response> responses = new CopyOnWriteArrayList<>();
++  final Map<String, AtomicInteger> lookups = new ConcurrentHashMap<>();
++  final Map<String, List<InetAddress[]>> answers = new ConcurrentHashMap<>();
++  String networkStage = "metadata";
++  String mediaUrl;
++  String outcome = "exit1";
++  boolean followRedirect;
++  Path partial;
++
++  EgressWorld() {
++    pipeline.fake = true;
++    pipeline.processOverride = this::run;
++    pipeline.resolver =
++        host -> {
++          if (host.contains(":") || host.matches("[0-9.]+"))
++            return PipelineWorld.fixtureAddresses(host);
++          int call =
++              lookups.computeIfAbsent(host, ignored -> new AtomicInteger()).getAndIncrement();
++          List<InetAddress[]> sequence = answers.get(host);
++          if (sequence == null) throw new UnknownHostException("Unconfigured fixture host");
++          return sequence.get(Math.min(call, sequence.size() - 1)).clone();
++        };
++    pipeline.connector =
++        (address, port, timeout) -> {
++          connections.add(address);
++          // A policy regression must fail the test and cannot reach a real external address.
++          if (!address.equals(PUBLIC)) throw new IOException("Unchecked fixture destination");
++          Socket socket = new Socket();
++          socket.connect(
++              new InetSocketAddress("127.0.0.1", pipeline.proxy.port()), (int) timeout.toMillis());
++          return socket;
++        };
++  }
++
++  void answer(String host, InetAddress[]... sequence) {
++    answers.put(host, List.of(sequence));
++  }
++
++  int lookups(String host) {
++    return lookups.getOrDefault(host, new AtomicInteger()).get();
++  }
++
++  ProcessResult run(List<String> args, Duration timeout) {
++    if (!args.getFirst().equals("yt-dlp") || !PipelineWorld.stage(args).equals(networkStage)) {
++      return pipeline.run(args, timeout);
++    }
++    pipeline.commands.add(List.copyOf(args));
++    try {
++      if (networkStage.equals("download")) {
++        partial = PipelineWorld.output(args).getParent().resolve("source.m4a.part");
++        Files.writeString(partial, "partial download");
++      }
++      int at = args.indexOf("--proxy");
++      if (at < 1) throw new IllegalStateException("yt-dlp command has no egress lease");
++      String proxyUrl = args.get(at + 1);
++      String target = mediaUrl == null ? args.getLast() : mediaUrl;
++      EgressHttp.Response response = EgressHttp.get(proxyUrl, target);
++      responses.add(response);
++      if (followRedirect && response.status() == 302) {
++        response = EgressHttp.get(proxyUrl, response.header("Location"));
++        responses.add(response);
++      }
++      if (outcome.equals("timeout")) throw JobFailure.of(JobFailure.Kind.TIMEOUT);
++      if (outcome.equals("failed")) throw JobFailure.of(JobFailure.Kind.FAILED);
++      if (outcome.equals("exit0")) {
++        if (networkStage.equals("download")) {
++          Files.copy(MediaFixtures.recording(1, "m4a"), partial.resolveSibling("source.m4a"));
++        }
++        return new ProcessResult(0, "{\"title\":\"Example talk\",\"duration\":300}", "");
++      }
++      return new ProcessResult(1, "", "download failed");
++    } catch (IOException e) {
++      throw new UncheckedIOException(e);
++    }
++  }
++
++  void unsupported() {
++    assertThat(pipeline.finishOne().text()).isEqualTo("Failed.");
++    pipeline.reply("This link is not a supported video.");
++    assertThat(pipeline.dirs()).isEmpty();
++    assertThat(pipeline.summaries()).isEmpty();
++    assertThat(pipeline.service("whisper")).isEmpty();
++    assertThat(pipeline.service("ollama")).isEmpty();
++    pipeline.noUploads();
++    Path deferred = pipeline.root.resolve("deferred-jobs.json");
++    if (Files.exists(deferred))
++      assertThat(PipelineWorld.json(PipelineWorld.read(deferred)).path("jobs")).isEmpty();
++    assertThat(pipeline.calls("sendMessage").stream().map(PipelineWorld.Event::text))
++        .noneMatch(text -> text.contains("unreachable") || text.contains("retry automatically"));
++  }
++
++  @Override
++  public void close() {
++    pipeline.close();
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java b/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java
+index 548adcb..bc4e41c 100644
+--- a/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java
++++ b/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java
+@@ -57,7 +57,13 @@ public class MediaAssertionSteps {
+             .filter(a -> PipelineWorld.stage(a).equals("download"))
+             .findFirst()
+             .orElseThrow();
+-    assertThat(c.get(c.indexOf("-f") + 1)).isEqualTo(s);
++    // T8 specifies the preference order; TD14 requires the security filter on every alternative.
++    String protocolFilter = "[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']";
++    String guardedPreference =
++        Arrays.stream(s.split("/"))
++            .map(preference -> preference + protocolFilter)
++            .collect(Collectors.joining("/"));
++    assertThat(c.get(c.indexOf("-f") + 1)).isEqualTo(guardedPreference);
+   }
+ 
+   @Then("the process mock records no audio delivery re-encoding invocation")
+diff --git a/src/it/java/com/video2podcast/functional/PipelineWorld.java b/src/it/java/com/video2podcast/functional/PipelineWorld.java
+index 10212ed..142bb9c 100644
+--- a/src/it/java/com/video2podcast/functional/PipelineWorld.java
++++ b/src/it/java/com/video2podcast/functional/PipelineWorld.java
+@@ -15,8 +15,10 @@ import com.video2podcast.Video2PodcastApplication;
+ import com.video2podcast.bot.TelegramBot;
+ import com.video2podcast.job.JobFailure;
+ import com.video2podcast.media.DefaultProcessRunner;
++import com.video2podcast.media.HostResolver;
+ import com.video2podcast.media.ProcessResult;
+ import com.video2podcast.media.ProcessRunner;
++import com.video2podcast.media.UpstreamConnector;
+ import io.cucumber.java.After;
+ import io.cucumber.java.Before;
+ import java.io.*;
+@@ -43,6 +45,17 @@ public class PipelineWorld implements AutoCloseable {
+   static final Duration WAIT = Duration.ofSeconds(30);
+   final List<Event> events = new CopyOnWriteArrayList<>();
+   final List<List<String>> commands = new CopyOnWriteArrayList<>();
++  ProcessRunner processOverride;
++  // Resolve fixture names without public DNS. The connector maps checked public addresses to the
++  // local media server; the production egress proxy still performs its real policy checks.
++  HostResolver resolver = PipelineWorld::fixtureAddresses;
++  UpstreamConnector connector =
++      (address, port, timeout) -> {
++        Socket socket = new Socket();
++        socket.connect(
++            new InetSocketAddress("127.0.0.1", this.proxy.port()), (int) timeout.toMillis());
++        return socket;
++      };
+   final List<ProcessWindow> processWindows = new CopyOnWriteArrayList<>();
+   String privateMetadataUrl;
+   final Map<String, String> properties = new LinkedHashMap<>();
+@@ -136,7 +149,11 @@ public class PipelineWorld implements AutoCloseable {
+               if (health != null) health.attachLogs();
+               c.getBeanFactory().registerSingleton("pipelineFixtureClock", clock);
+               c.getBeanFactory()
+-                  .registerSingleton("pipelineFixtureProcesses", (ProcessRunner) this::run);
++                  .registerSingleton(
++                      "pipelineFixtureProcesses",
++                      processOverride == null ? (ProcessRunner) this::run : processOverride);
++              c.getBeanFactory().registerSingleton("pipelineFixtureResolver", resolver);
++              c.getBeanFactory().registerSingleton("pipelineFixtureConnector", connector);
+               if (deferred != null) {
+                 deferred.schedule.initialize();
+                 c.getBeanFactory().registerSingleton("taskScheduler", deferred.schedule);
+@@ -256,6 +273,15 @@ public class PipelineWorld implements AutoCloseable {
+     }
+   }
+ 
++  static InetAddress[] fixtureAddresses(String host) throws UnknownHostException {
++    // Preserve literal addresses: even fixture redirects to loopback must be rejected by the proxy.
++    return new InetAddress[] {
++      host.contains(":") || host.matches("[0-9.]+")
++          ? InetAddress.getByName(host)
++          : InetAddress.getByAddress(new byte[] {93, (byte) 184, (byte) 216, 34})
++    };
++  }
++
+   record ProcessWindow(long start, long end) {}
+ 
+   private ProcessResult runCommand(List<String> original, Duration limit) {
+@@ -286,8 +312,7 @@ public class PipelineWorld implements AutoCloseable {
+       }
+       if (!fake) {
+         var args = new ArrayList<>(original);
+-        if (args.getFirst().equals("yt-dlp"))
+-          args.addAll(1, List.of("--proxy", proxy.baseUrl(), "--ignore-config"));
++        if (args.getFirst().equals("yt-dlp")) args.add(1, "--ignore-config");
+         ProcessResult result = new DefaultProcessRunner().run(args, limit);
+         Files.writeString(
+             root.resolve("process.log"),
+@@ -699,6 +724,22 @@ public class PipelineWorld implements AutoCloseable {
+ 
+   @TestConfiguration(proxyBeanMethods = false)
+   static class Fixtures {
++    @Bean
++    @Primary
++    HostResolver testResolver(
++        @org.springframework.beans.factory.annotation.Qualifier("pipelineFixtureResolver")
++            HostResolver resolver) {
++      return resolver;
++    }
++
++    @Bean
++    @Primary
++    UpstreamConnector testConnector(
++        @org.springframework.beans.factory.annotation.Qualifier("pipelineFixtureConnector")
++            UpstreamConnector connector) {
++      return connector;
++    }
++
+     @Bean
+     @Primary
+     Clock testClock(
+diff --git a/src/it/java/com/video2podcast/functional/TranscriptWorld.java b/src/it/java/com/video2podcast/functional/TranscriptWorld.java
+index ad5eb99..f545381 100644
+--- a/src/it/java/com/video2podcast/functional/TranscriptWorld.java
++++ b/src/it/java/com/video2podcast/functional/TranscriptWorld.java
+@@ -13,7 +13,9 @@ import com.github.tomakehurst.wiremock.http.ResponseDefinition;
+ import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
+ import com.video2podcast.Video2PodcastApplication;
+ import com.video2podcast.bot.TelegramBot;
++import com.video2podcast.media.HostResolver;
+ import com.video2podcast.media.ProcessRunner;
++import com.video2podcast.media.UpstreamConnector;
+ import io.cucumber.java.After;
+ import io.cucumber.java.Before;
+ import java.nio.charset.StandardCharsets;
+@@ -149,6 +151,22 @@ public class TranscriptWorld implements AutoCloseable {
+                           }
+                           : audio::run;
+               c.getBeanFactory().registerSingleton("retainedFixtureProcesses", runner);
++              c.getBeanFactory()
++                  .registerSingleton(
++                      "retainedFixtureResolver", (HostResolver) PipelineWorld::fixtureAddresses);
++              c.getBeanFactory()
++                  .registerSingleton(
++                      "retainedFixtureConnector",
++                      (UpstreamConnector)
++                          (address, port, timeout) -> {
++                            if (audio == null || audio.media == null)
++                              throw new java.io.IOException("No media fixture");
++                            java.net.Socket socket = new java.net.Socket();
++                            socket.connect(
++                                new java.net.InetSocketAddress("127.0.0.1", audio.media.port()),
++                                (int) timeout.toMillis());
++                            return socket;
++                          });
+             })
+             .run(
+                 props.entrySet().stream()
+@@ -348,6 +366,22 @@ public class TranscriptWorld implements AutoCloseable {
+ 
+   @TestConfiguration(proxyBeanMethods = false)
+   static class Fixtures {
++    @Bean
++    @Primary
++    HostResolver retainedResolver(
++        @org.springframework.beans.factory.annotation.Qualifier("retainedFixtureResolver")
++            HostResolver resolver) {
++      return resolver;
++    }
++
++    @Bean
++    @Primary
++    UpstreamConnector retainedConnector(
++        @org.springframework.beans.factory.annotation.Qualifier("retainedFixtureConnector")
++            UpstreamConnector connector) {
++      return connector;
++    }
++
+     @Bean
+     @Primary
+     Clock transcriptClock(

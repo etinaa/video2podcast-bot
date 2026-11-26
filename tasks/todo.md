@@ -401,7 +401,7 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: TD12
   - Files: `pom.xml`, `application.yml`, `summary/OllamaLlmClient.java`, `summary/OllamaLlmClientTest.java`, `docs/decisions.md`
 
-- [~] **TD14 [security]: Block internal addresses after DNS resolution, on redirects and on rebinding** (L)
+- [x] **TD14 [security]: Block internal addresses after DNS resolution, on redirects and on rebinding** (L)
   - Why: review 2026-11-26, finding 1. `UrlValidator` checks only how the host is written, so `169.254.169.254.nip.io` passes, and yt-dlp follows redirects to internal hosts. Some internal ranges are not blocked (`0.0.0.0/8`, `198.18.0.0/15`, multicast, `240.0.0.0/4`).
   - Type: technical task with the Tester (owner, 2026-11-26): Architect, Developer, Tester, both reviewers; no Analyst, no Gherkin.
   - Acceptance:
