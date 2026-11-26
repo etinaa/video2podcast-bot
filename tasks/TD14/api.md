@@ -30,7 +30,7 @@ IPv6 is an allow-list: only global unicast `2000::/3` passes, minus these blocke
 | 2001:db8::/32, 3fff::/20 | `documentation` |
 | 2002::/16 (6to4) | `6to4` |
 
-An `Inet6Address` that is an IPv4-mapped (`::ffff:a.b.c.d`) or IPv4-compatible address is converted to its IPv4 address and checked as IPv4 before the rules above (the JDK already returns `Inet4Address` for mapped addresses; the code must not depend on it). A scoped address (`%` in the text) is blocked.
+An `Inet6Address` that is an IPv4-mapped address (`::ffff:a.b.c.d`) is converted to its IPv4 address and checked as IPv4 before the rules above. An IPv4-compatible address (`::a.b.c.d`) is not converted: it is always blocked as `ipv6-non-global` (the JDK already returns `Inet4Address` for mapped addresses; the code must not depend on it). A scoped address (`%` in the text) is blocked.
 
 ```java
 public final class AddressPolicy {
@@ -107,7 +107,7 @@ public class EgressProxy implements AutoCloseable {
 }
 ```
 
-Constants (not configurable): connect timeout 10 s; request head at most 16 KiB and read within 10 s; at most 64 open connections per lease (more get `503`); socket copy buffer 16 KiB.
+Constants (not configurable): connect timeout 10 s; request head at most 16 KiB and read within 10 s; at most 64 open connections per lease (more get `503`); socket copy buffer 16 KiB; idle timeout 30 s after the client half-closes a tunnel (TD21).
 
 ### What the proxy speaks (HTTP/1.1, all responses carry `Connection: close`)
 
@@ -115,7 +115,7 @@ Every request needs `Proxy-Authorization: Basic base64("egress:" + token)` with 
 
 | Request | Behaviour |
 |---|---|
-| `CONNECT host:port HTTP/1.1` | Port must be 1..65535 (any port is allowed; ports are not a boundary here). Resolve `host` once through `HostResolver`; if any address is blocked: `403`, `lease.blocked = true`. Else connect (in answer order, IPv4 first as the JDK returns) to a checked address through `UpstreamConnector`; the first success: `200 Connection established`, then copy bytes both ways until either side closes (then close both). All addresses failing to connect or no answer: `502`. |
+| `CONNECT host:port HTTP/1.1` | Port must be 1..65535 (any port is allowed; ports are not a boundary here). Resolve `host` once through `HostResolver`; if any address is blocked: `403`, `lease.blocked = true`. Else connect (in answer order, IPv4 first as the JDK returns) to a checked address through `UpstreamConnector`; the first success: `200 Connection established`, then copy bytes both ways. When the client half-closes (sends FIN), the proxy half-closes the upstream and keeps copying the answer; both sockets close when the upstream finishes, when the upstream sends nothing for 30 s after that half-close (TD21), or when the lease or the proxy closes. All addresses failing to connect or no answer: `502`. |
 | `GET\|HEAD\|POST\|PUT\|DELETE\|OPTIONS\|PATCH http://host[:port]/path HTTP/1.1` | Only `http://` absolute-URI. Same resolve, check and connect as above (default port 80). Forward the request to the upstream in origin form (`METHOD /path HTTP/1.1`), drop `Proxy-Authorization` and `Proxy-Connection`, set `Connection: close`, keep other headers (including `Host`), copy the request body and the response both ways as raw bytes until close. One request per connection. |
 | anything else (origin-form request, `https://` absolute URI, unknown method, malformed or oversized head, a `host` with user-info) | `400` (malformed) or `405` (method). No lookup. Not `blocked`. |
 

@@ -465,3 +465,13 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Verify: the runs above, recorded in `tasks/TD20/evidence.md`.
   - Depends on: TD2, TD6, T19
   - Files: `src/test`, `src/it` (Tester), `pom.xml` if needed
+
+- [~] **TD21 [debt]: Idle timeout for half-closed proxy tunnels** (S)
+  - Why: TD14 dev review round 1 (reviewer-claude, suggestion). After the client half-closes, `EgressProxy` waits for the upstream with no bound, so an idle upstream (keep-alive, a stalled CDN) holds the tunnel and one of the 64 connection slots until the yt-dlp run ends; many such tunnels in one run could turn later requests into 503.
+  - Type: technical task (owner, 2026-11-26): Architect, Developer, both reviewers; no Analyst, no Tester, no Gherkin.
+  - Acceptance:
+    - After the client half-closes, the upstream socket gets a read timeout (30-60 s); on the timeout both sockets close and the connection slot is freed.
+    - The timeout is a constant in `EgressProxy`. Normal downloads and answers that keep arriving are not affected.
+  - Verify: a unit test in `EgressProxyTest` (an idle upstream after a half-close is closed after the timeout and its slot is freed); `./mvnw verify -Dno-it`.
+  - Depends on: TD14
+  - Files: `media/EgressProxy.java`, `src/test/java/com/video2podcast/media/EgressProxyTest.java`, `tasks/TD14/api.md` or `docs/decisions.md` D19 if the contract changes
