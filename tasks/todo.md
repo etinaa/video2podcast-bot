@@ -413,14 +413,15 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: T8, TD5
   - Files: `media/UrlValidator.java`, `media/YtDlpClient.java`, a new connect-time guard (e.g. `media/EgressProxy`), `config/*`, `docs/decisions.md`, `docs/host-setup.md`, tests
 
-- [ ] **TD15 [security]: No user links in yt-dlp error logs** (S)
+- [~] **TD15 [security]: No user links in yt-dlp error logs** (S)
   - Why: review 2026-11-26, finding 2. `YtDlpClient` logs up to 2000 characters of yt-dlp stderr at WARN, which usually contains the URL. The rest of the code never logs links.
+  - Type: technical task (owner, 2026-11-26): Architect, Developer, both reviewers; no Analyst, no Tester, no Gherkin.
   - Acceptance:
-    - URLs (http/https) and the submitted link are masked in every logged yt-dlp output; the error reason stays readable (TD7 keeps working).
-    - No other log line prints a user link (checked by a test over the logged output of the failure scenarios).
-  - Verify: `./mvnw verify -Dno-it` (unit tests for the masking).
+    - URLs (http/https), the submitted link and the video ID (for example `[youtube] <id>:`) are masked in every logged yt-dlp output (owner, 2026-11-26); the extractor name and the error reason stay readable, and the error classification (TD7) still works on the unmasked text.
+    - No other log line prints a user link or video ID (checked by unit tests over the captured log output of the yt-dlp failure paths: non-zero exit, timeout, runner failure, blocked download, bad metadata).
+  - Verify: `./mvnw verify -Dno-it` (unit tests for the masking and the captured logs).
   - Depends on: TD7
-  - Files: `media/YtDlpClient.java`, tests
+  - Files: `media/YtDlpClient.java`, unit tests
 
 - [ ] **TD16 [debt]: Delivery off the update thread, buttons from the current state, audio not behind whole jobs** (M)
   - Why: review 2026-11-26, findings 4, 5, 7. The transcript upload runs on the single update thread, so all users wait. Button edits use a stale job snapshot, so parallel audio and transcript deliveries can leave "Preparing audio…" or "Sending transcript…" for good. The audio send waits in the job queue behind whole videos, and a restart in that window loses it silently.
