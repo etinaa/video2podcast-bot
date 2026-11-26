@@ -31,7 +31,6 @@ public class YtDlpClient {
    */
   private static final String PRINT_FIELDS = "%(.{title,duration,is_live,_type,playlist_index})j";
 
-  private static final int LOG_LIMIT = 2000;
   private static final Set<String> COLLECTIONS = Set.of("playlist", "multi_video");
 
   /**
@@ -77,7 +76,7 @@ public class YtDlpClient {
             url,
             jobs.metadataTimeout(),
             null);
-    requireSuccess(result);
+    requireSuccess(result, url);
     return parse(result.stdout());
   }
 
@@ -117,7 +116,7 @@ public class YtDlpClient {
             url,
             jobs.downloadTimeout(),
             jobDir);
-    requireSuccess(result);
+    requireSuccess(result, url);
     List<Path> sources = sourceFiles(jobDir, false);
     if (sources.size() != 1) {
       throw JobFailure.of(JobFailure.Kind.FAILED);
@@ -174,22 +173,28 @@ public class YtDlpClient {
         : JobFailure.of(JobFailure.Kind.UNSUPPORTED, cause);
   }
 
-  private void requireSuccess(ProcessResult result) {
+  private void requireSuccess(ProcessResult result, String url) {
     if (result.exitCode() != 0) {
       String stderr = result.stderr() == null ? "" : result.stderr();
       if (LOG.isWarnEnabled()) {
-        LOG.warn("yt-dlp exited with {}: {}", result.exitCode(), forLog(stderr));
+        LOG.warn("yt-dlp exited with {}: {}", result.exitCode(), LogMask.forLog(stderr, url));
       }
       throw JobFailure.of(StderrClassifier.classify(stderr));
     }
   }
 
+  // The Jackson exception quotes stdout, which can be a link, so it is not kept as the cause.
+  @SuppressWarnings("PMD.PreserveStackTrace")
   private VideoMetadata parse(String stdout) {
     JsonNode root;
     try {
       root = Json.MAPPER.readTree(stdout);
     } catch (IOException | RuntimeException e) {
-      throw JobFailure.of(JobFailure.Kind.FAILED, e);
+      if (LOG.isWarnEnabled()) {
+        LOG.warn(
+            "yt-dlp printed metadata that is not valid JSON ({})", e.getClass().getSimpleName());
+      }
+      throw JobFailure.of(JobFailure.Kind.FAILED);
     }
     if (root == null || !root.isObject()) {
       throw JobFailure.of(JobFailure.Kind.FAILED);
@@ -239,10 +244,5 @@ public class YtDlpClient {
       throw JobFailure.of(JobFailure.Kind.FAILED, e);
     }
     return found;
-  }
-
-  static String forLog(String stderr) {
-    String text = stderr.length() > LOG_LIMIT ? stderr.substring(0, LOG_LIMIT) : stderr;
-    return text.replace('\r', ' ').replace('\n', ' ');
   }
 }

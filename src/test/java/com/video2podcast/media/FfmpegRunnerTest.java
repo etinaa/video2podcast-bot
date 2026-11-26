@@ -396,4 +396,32 @@ class FfmpegRunnerTest {
                 .encodeM4a(dir.resolve("s.webm"), target, 64, true),
         Kind.FAILED);
   }
+
+  @Test
+  void aFailedProbeLogsStderrWithoutLinks() {
+    FakeProcessRunner runner =
+        FakeProcessRunner.returning(
+            new ProcessResult(1, "", "comment: https://example.com/watch?v=abc\nboom"));
+
+    try (LogCapture log = new LogCapture()) {
+      assertThat(new FfmpegRunner(runner, JOBS).probeAudioCodec(dir.resolve("source.m4a")))
+          .isEmpty();
+
+      assertThat(log.messages()).containsExactly("ffprobe exited with 1: comment: <url> boom");
+    }
+  }
+
+  @Test
+  void aFailedEncodeLogsStderrWithoutLinks() {
+    FakeProcessRunner runner =
+        FakeProcessRunner.returning(
+            new ProcessResult(1, "", "comment: https://example.com/watch?v=abc\nboom"));
+
+    try (LogCapture log = new LogCapture()) {
+      assertKind(
+          () -> new FfmpegRunner(runner, JOBS).toWav(dir.resolve("source.m4a"), dir), Kind.FAILED);
+
+      assertThat(log.messages()).containsExactly("ffmpeg exited with 1: comment: <url> boom");
+    }
+  }
 }

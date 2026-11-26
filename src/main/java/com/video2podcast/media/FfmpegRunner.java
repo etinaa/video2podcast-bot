@@ -154,9 +154,7 @@ public class FfmpegRunner {
     if (result.exitCode() != 0) {
       if (LOG.isWarnEnabled()) {
         LOG.warn(
-            "ffprobe exited with {}: {}",
-            result.exitCode(),
-            YtDlpClient.forLog(result.stderr() == null ? "" : result.stderr()));
+            "ffprobe exited with {}: {}", result.exitCode(), LogMask.forLog(result.stderr(), null));
       }
       return Optional.empty();
     }
@@ -177,7 +175,7 @@ public class FfmpegRunner {
     if (result.exitCode() != 0) {
       String stderr = result.stderr() == null ? "" : result.stderr();
       if (LOG.isWarnEnabled()) {
-        LOG.warn("ffmpeg exited with {}: {}", result.exitCode(), YtDlpClient.forLog(stderr));
+        LOG.warn("ffmpeg exited with {}: {}", result.exitCode(), LogMask.forLog(stderr, null));
       }
       throw JobFailure.of(JobFailure.Kind.FAILED);
     }

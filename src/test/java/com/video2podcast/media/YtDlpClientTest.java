@@ -665,9 +665,203 @@ class YtDlpClientTest {
     }
   }
 
+  // ---- what reaches the log (TD15) ----
+
+  private static final String SECRET_URL = "https://example.com/v?token=abc";
+  private static final String ID = "jNQXAC9IVRw";
+
+  private LogCapture log;
+
+  @BeforeEach
+  void captureLog() {
+    log = new LogCapture();
+  }
+
+  @AfterEach
+  void releaseLog() {
+    log.close();
+  }
+
+  private void assertNoSecretInLog() {
+    assertThat(log.text())
+        .doesNotContain(ID)
+        .doesNotContain("token=abc")
+        .doesNotContain("example.com")
+        .doesNotContain("https://")
+        .doesNotContain("secret/path")
+        .doesNotContain("private-videos");
+  }
+
+  private static String noisyStderr() {
+    return "[youtube] Extracting URL: "
+        + SECRET_URL
+        + "\n[youtube] "
+        + ID
+        + ": Downloading player\nWARNING: redirect to https://example.com/redirect?token=abc\n"
+        + "ERROR: [youtube] "
+        + ID
+        + ": Video unavailable (example.com/v?token=abc)\n";
+  }
+
+  private static final String EXPECTED_LINE =
+      "yt-dlp exited with 1: [youtube] Extracting URL: <url> [youtube] <id>: Downloading player"
+          + " WARNING: redirect to <url> ERROR: [youtube] <id>: Video unavailable (<url> ";
+
   @Test
-  void logTextIsTruncatedAndOneLine() {
-    String text = YtDlpClient.forLog("a\r\nb" + "c".repeat(5000));
-    assertThat(text).hasSize(2000).doesNotContain("\n").doesNotContain("\r");
+  void aFailedMetadataCallLogsOneMaskedLine() {
+    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", noisyStderr()));
+
+    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.FAILED);
+
+    assertThat(log.messages()).containsExactly(EXPECTED_LINE);
+    assertNoSecretInLog();
+  }
+
+  @Test
+  void aFailedDownloadLogsOneMaskedLine() {
+    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", noisyStderr()));
+
+    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.FAILED);
+
+    assertThat(log.messages()).containsExactly(EXPECTED_LINE);
+    assertNoSecretInLog();
+  }
+
+  @Test
+  void aMarkerInsideALinkStillClassifiesButIsNotLogged() {
+    FakeProcessRunner runner =
+        FakeProcessRunner.returning(
+            new ProcessResult(1, "", "ERROR: Unable to open https://x.example/private-videos"));
+
+    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.PRIVATE);
+
+    assertThat(log.messages()).containsExactly("yt-dlp exited with 1: ERROR: Unable to open <url>");
+    assertNoSecretInLog();
+  }
+
+  @Test
+  void aTimeoutLogsNothingFromTheClient() {
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          throw JobFailure.of(Kind.TIMEOUT);
+        });
+
+    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.TIMEOUT);
+    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.TIMEOUT);
+
+    assertThat(log.events()).isEmpty();
+    assertNoSecretInLog();
+  }
+
+  @Test
+  void aRunnerFailureLogsNothingFromTheClient() {
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          throw JobFailure.of(Kind.FAILED, new IOException("Cannot run program \"yt-dlp\""));
+        });
+
+    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.FAILED);
+    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.FAILED);
+
+    assertThat(log.events()).isEmpty();
+    assertNoSecretInLog();
+  }
+
+  @Test
+  void aBlockedDownloadLogsOnlyTheProxyLine() {
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          connectThroughProxy(args, "internal.example:443");
+          return new ProcessResult(1, "", noisyStderr());
+        });
+
+    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.UNSUPPORTED);
+
+    assertThat(log.messages()).hasSize(1);
+    assertThat(log.messages().get(0)).startsWith("egress blocked: range=").contains("port=443");
+    assertThat(log.text()).doesNotContain("internal.example").doesNotContain("secret");
+    assertNoSecretInLog();
+  }
+
+  @Test
+  void theLineAboutFilesThatCannotBeRemovedHoldsNoLink() {
+    Path jobDir = dir.resolve("job2");
+    try {
+      Files.createDirectory(jobDir);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          connectThroughProxy(args, "internal.example:443");
+          try {
+            Files.delete(jobDir);
+          } catch (IOException e) {
+            throw new UncheckedIOException(e);
+          }
+          return ok("");
+        });
+
+    assertKind(() -> client(runner).downloadAudio(SECRET_URL, jobDir), Kind.UNSUPPORTED);
+
+    assertThat(log.messages()).contains("Could not remove the files of a blocked download");
+    assertNoSecretInLog();
+  }
+
+  @Test
+  void metadataThatIsNotJsonLogsOnlyTheExceptionClass() {
+    for (String stdout :
+        new String[] {SECRET_URL, "not json", "{\"title\":\"T\",\"duration\":5} " + SECRET_URL}) {
+      FakeProcessRunner runner = FakeProcessRunner.returning(ok(stdout));
+      assertThatThrownBy(() -> client(runner).fetchMetadata(SECRET_URL))
+          .isInstanceOfSatisfying(
+              JobFailure.class,
+              f -> {
+                assertThat(f.kind()).isEqualTo(Kind.FAILED);
+                assertThat(f.getCause()).isNull();
+              });
+    }
+
+    assertThat(log.messages())
+        .hasSize(3)
+        .allMatch(m -> m.matches("yt-dlp printed metadata that is not valid JSON \\(\\w+\\)"));
+    assertThat(log.messages().get(0)).endsWith("(JsonParseException)");
+    assertNoSecretInLog();
+  }
+
+  @Test
+  void metadataThatParsesButIsNotAnObjectLogsNothing() {
+    for (String stdout : new String[] {"[1]", ""}) {
+      FakeProcessRunner runner = FakeProcessRunner.returning(ok(stdout));
+      assertThatThrownBy(() -> client(runner).fetchMetadata(SECRET_URL))
+          .isInstanceOfSatisfying(
+              JobFailure.class,
+              f -> {
+                assertThat(f.kind()).isEqualTo(Kind.FAILED);
+                assertThat(f.getCause()).isNull();
+              });
+    }
+
+    assertThat(log.events()).isEmpty();
+  }
+
+  @Test
+  void aSuccessfulRunLogsNothingWhateverStderrHolds() {
+    FakeProcessRunner runner =
+        FakeProcessRunner.returning(
+            new ProcessResult(0, "{\"title\":\"T\",\"duration\":5}", noisyStderr()));
+
+    client(runner).fetchMetadata(SECRET_URL);
+
+    assertThat(log.events()).isEmpty();
+  }
+
+  @Test
+  void aNullStderrOnFailureLogsAnEmptyText() {
+    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(2, "", null));
+
+    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.FAILED);
+
+    assertThat(log.messages()).containsExactly("yt-dlp exited with 2: ");
   }
 }
