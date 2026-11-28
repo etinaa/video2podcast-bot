@@ -11,6 +11,7 @@ import com.video2podcast.job.ButtonRefresher;
 import com.video2podcast.job.DeferredJobRunner;
 import com.video2podcast.job.DeferredJobs;
 import com.video2podcast.job.DeferredNotifier;
+import com.video2podcast.job.DeliveryExecutor;
 import com.video2podcast.job.DeliveryService;
 import com.video2podcast.job.HealthChecks;
 import com.video2podcast.job.JobQueue;
@@ -43,8 +44,8 @@ public class PipelineConfig {
   }
 
   @Bean
-  ButtonRefresher summaryButtonRefresher(TelegramGateway gateway) {
-    return new SummaryButtonRefresher(gateway);
+  ButtonRefresher summaryButtonRefresher(TelegramGateway gateway, JobStore store) {
+    return new SummaryButtonRefresher(gateway, store);
   }
 
   @Bean
@@ -103,7 +104,11 @@ public class PipelineConfig {
 
   @Bean
   DeliveryCallbackHandler deliveryCallbackHandler(
-      TelegramGateway gateway, DeliveryService delivery, AudioPreparer audio, JobQueue queue) {
-    return new DeliveryCallbackHandler(gateway, delivery, audio, queue);
+      TelegramGateway gateway,
+      DeliveryService delivery,
+      AudioPreparer audio,
+      DeliveryExecutor executor,
+      ButtonRefresher buttons) {
+    return new DeliveryCallbackHandler(gateway, delivery, audio, executor, buttons);
   }
 }

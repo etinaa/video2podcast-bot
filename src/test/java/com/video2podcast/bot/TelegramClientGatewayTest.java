@@ -11,6 +11,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.post;
 import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
@@ -180,6 +181,20 @@ class TelegramClientGatewayTest {
 
     assertThatThrownBy(() -> gateway.editButtons(5L, 9, List.of()))
         .isInstanceOf(TelegramGatewayException.class);
+  }
+
+  @Test
+  void editButtonsTreatsMessageNotModifiedAsSuccess() {
+    telegram.stubFor(
+        post(urlPathEqualTo(path("editMessageReplyMarkup")))
+            .willReturn(
+                aResponse()
+                    .withStatus(400)
+                    .withBody(
+                        "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message\"}")
+                    .withHeader("Content-Type", "application/json")));
+
+    assertThatCode(() -> gateway.editButtons(5L, 9, List.of())).doesNotThrowAnyException();
   }
 
   @Test

@@ -1,6 +1,7 @@
 package com.video2podcast.config;
 
 import com.video2podcast.job.ButtonRefresher;
+import com.video2podcast.job.DeliveryExecutor;
 import com.video2podcast.job.JobQueue;
 import com.video2podcast.job.JobStore;
 import com.video2podcast.job.RetentionSweeper;
@@ -22,6 +23,11 @@ public class JobConfig {
   @Bean
   JobQueue jobQueue() {
     return new JobQueue();
+  }
+
+  @Bean
+  DeliveryExecutor deliveryExecutor() {
+    return new DeliveryExecutor();
   }
 
   /**

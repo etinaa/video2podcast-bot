@@ -11,6 +11,7 @@ import com.video2podcast.job.ButtonRefresher;
 import com.video2podcast.job.DeferredJobRunner;
 import com.video2podcast.job.DeferredJobs;
 import com.video2podcast.job.DeferredNotifier;
+import com.video2podcast.job.DeliveryExecutor;
 import com.video2podcast.job.DeliveryService;
 import com.video2podcast.job.HealthChecks;
 import com.video2podcast.job.JobQueue;
@@ -61,6 +62,7 @@ class PipelineConfigTest {
         .withBean(SummaryService.class, () -> mock(SummaryService.class))
         .withBean(JobStore.class, () -> mock(JobStore.class))
         .withBean(JobQueue.class, () -> mock(JobQueue.class))
+        .withBean(DeliveryExecutor.class, () -> mock(DeliveryExecutor.class))
         .withBean(UrlValidator.class, UrlValidator::new)
         .withBean(HealthChecks.class, () -> mock(HealthChecks.class))
         .withBean(AccessService.class, () -> mock(AccessService.class))

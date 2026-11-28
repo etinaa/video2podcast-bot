@@ -1,11 +1,10 @@
 package com.video2podcast.bot;
 
+import com.video2podcast.job.ButtonRefresher;
+import com.video2podcast.job.DeliveryExecutor;
 import com.video2podcast.job.DeliveryService;
 import com.video2podcast.job.DeliveryService.Claim;
 import com.video2podcast.job.FileKind;
-import com.video2podcast.job.FileState;
-import com.video2podcast.job.JobFile;
-import com.video2podcast.job.JobQueue;
 import com.video2podcast.job.JobRecord;
 import com.video2podcast.job.JobStoreException;
 import com.video2podcast.media.AudioPreparer;
@@ -41,14 +40,20 @@ public class DeliveryCallbackHandler {
   private final TelegramGateway gateway;
   private final DeliveryService delivery;
   private final AudioPreparer audio;
-  private final JobQueue queue;
+  private final DeliveryExecutor executor;
+  private final ButtonRefresher buttons;
 
   public DeliveryCallbackHandler(
-      TelegramGateway gateway, DeliveryService delivery, AudioPreparer audio, JobQueue queue) {
+      TelegramGateway gateway,
+      DeliveryService delivery,
+      AudioPreparer audio,
+      DeliveryExecutor executor,
+      ButtonRefresher buttons) {
     this.gateway = gateway;
     this.delivery = delivery;
     this.audio = audio;
-    this.queue = queue;
+    this.executor = executor;
+    this.buttons = buttons;
   }
 
   /**
@@ -87,21 +92,21 @@ public class DeliveryCallbackHandler {
   }
 
   private void startAudio(CallbackQuery callback, String jobId, Claim claim) {
-    JobRecord job = claim.job();
     answer(callback, PREPARING);
-    editButtons(job, jobId, FileState.SENDING, transcriptState(job));
+    buttons.refresh(claim.job());
     try {
-      queue.submit(() -> deliverAudio(jobId, claim));
+      executor.submit(() -> deliverAudio(jobId, claim));
     } catch (RejectedExecutionException e) {
       LOG.error("Could not queue the audio of job {}", jobId, e);
-      failAudio(job, jobId);
+      failAudio(claim.job(), jobId);
     }
   }
 
-  /** Runs in the queue worker. Never throws. */
+  /** Runs on a delivery thread. Never throws. */
   private void deliverAudio(String jobId, Claim claim) {
     JobRecord job = claim.job();
     PreparedAudio prepared = null;
+    boolean sent = false;
     try {
       prepared = audio.prepare(claim.file(), job.durationSeconds());
       String title = FileNames.limit(job.title() == null ? "" : job.title(), MAX_TITLE);
@@ -113,14 +118,18 @@ public class DeliveryCallbackHandler {
           PERFORMER,
           caption(prepared),
           job.durationSeconds());
+      sent = true;
     } catch (RuntimeException e) {
       LOG.error("Could not send the audio of job {}", jobId, e);
-      failAudio(job, jobId);
-      return;
     } finally {
+      // Before the claim is released: a retry on the other worker writes the same out.m4a.
       if (prepared != null && !prepared.file().equals(claim.file())) {
         deleteQuietly(prepared.file());
       }
+    }
+    if (!sent) {
+      failAudio(job, jobId);
+      return;
     }
     Optional<JobRecord> done;
     try {
@@ -129,22 +138,24 @@ public class DeliveryCallbackHandler {
       LOG.error("The audio of job {} was sent but could not be marked as sent", jobId, e);
       return;
     }
-    editButtons(job, jobId, FileState.SENT, transcriptState(done.orElse(job)));
+    buttons.refresh(done.orElse(job));
   }
 
   private void failAudio(JobRecord job, String jobId) {
-    FileState transcript = transcriptState(job);
+    fail(job, jobId, FileKind.AUDIO, AUDIO_SEND_FAILED);
+  }
+
+  private void fail(JobRecord job, String jobId, FileKind kind, String message) {
     try {
-      Optional<JobRecord> released = delivery.release(jobId, FileKind.AUDIO);
-      transcript = transcriptState(released.orElse(job));
+      delivery.release(jobId, kind);
     } catch (RuntimeException e) {
-      LOG.error("Could not release the audio of job {}", jobId, e);
+      LOG.error("Could not release the {} of job {}", kind, jobId, e);
     }
-    editButtons(job, jobId, FileState.AVAILABLE, transcript);
+    buttons.refresh(job);
     try {
-      gateway.sendMessage(job.chatId(), AUDIO_SEND_FAILED, List.of());
+      gateway.sendMessage(job.chatId(), message, List.of());
     } catch (RuntimeException e) {
-      LOG.warn("Could not tell the user that the audio of job {} failed", jobId, e);
+      LOG.warn("Could not tell the user that the {} of job {} failed", kind, jobId, e);
     }
   }
 
@@ -177,14 +188,24 @@ public class DeliveryCallbackHandler {
   }
 
   private void send(CallbackQuery callback, String jobId, Claim claim) {
-    JobRecord job = claim.job();
     answer(callback, SENDING);
-    editButtons(job, jobId, audioState(job), FileState.SENDING);
+    buttons.refresh(claim.job());
+    try {
+      executor.submit(() -> deliverTranscript(jobId, claim));
+    } catch (RejectedExecutionException e) {
+      LOG.error("Could not queue the transcript of job {}", jobId, e);
+      fail(claim.job(), jobId, FileKind.TRANSCRIPT, SEND_FAILED);
+    }
+  }
+
+  /** Runs on a delivery thread. Never throws. */
+  private void deliverTranscript(String jobId, Claim claim) {
+    JobRecord job = claim.job();
     try {
       gateway.sendDocument(job.chatId(), claim.file(), FileNames.transcriptName(job.title()), null);
     } catch (RuntimeException e) {
       LOG.error("Could not send the transcript of job {}", jobId, e);
-      fail(job, jobId);
+      fail(job, jobId, FileKind.TRANSCRIPT, SEND_FAILED);
       return;
     }
     Optional<JobRecord> done;
@@ -194,33 +215,7 @@ public class DeliveryCallbackHandler {
       LOG.error("The transcript of job {} was sent but could not be marked as sent", jobId, e);
       return;
     }
-    editButtons(job, jobId, audioState(done.orElse(job)), FileState.SENT);
-  }
-
-  private void fail(JobRecord job, String jobId) {
-    try {
-      delivery.release(jobId, FileKind.TRANSCRIPT);
-    } catch (RuntimeException e) {
-      LOG.error("Could not release the transcript of job {}", jobId, e);
-    }
-    editButtons(job, jobId, audioState(job), FileState.AVAILABLE);
-    try {
-      gateway.sendMessage(job.chatId(), SEND_FAILED, List.of());
-    } catch (RuntimeException e) {
-      LOG.warn("Could not tell the user that the transcript of job {} failed", jobId, e);
-    }
-  }
-
-  private void editButtons(JobRecord job, String jobId, FileState audio, FileState transcript) {
-    if (job.summaryMessageId() == null) {
-      return;
-    }
-    try {
-      gateway.editButtons(
-          job.chatId(), job.summaryMessageId(), Keyboards.delivery(jobId, audio, transcript));
-    } catch (RuntimeException e) {
-      LOG.warn("Could not update the buttons of job {}", jobId, e);
-    }
+    buttons.refresh(done.orElse(job));
   }
 
   private void answer(CallbackQuery callback, String text) {
@@ -230,15 +225,5 @@ public class DeliveryCallbackHandler {
     } catch (RuntimeException e) {
       LOG.warn("Could not answer callback {}", callbackId, e);
     }
-  }
-
-  private static FileState transcriptState(JobRecord job) {
-    JobFile transcript = job.files().get(FileKind.TRANSCRIPT);
-    return transcript == null ? FileState.AVAILABLE : transcript.state();
-  }
-
-  private static FileState audioState(JobRecord job) {
-    JobFile audio = job.files().get(FileKind.AUDIO);
-    return audio == null ? FileState.AVAILABLE : audio.state();
   }
 }

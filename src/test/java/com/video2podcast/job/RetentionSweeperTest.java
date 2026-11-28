@@ -93,13 +93,14 @@ class RetentionSweeperTest {
   }
 
   @Test
-  void sweepDoesNotRefreshWhenNothingExpiredNow() throws IOException {
+  void sweepRefreshesWithTheFinalRecordWhenItRemovesAJobWithNothingExpiredNow() throws IOException {
     Path jobDir = publish("a", FileState.SENT, FileState.SENT, DEADLINE);
 
     sweeper.sweep();
 
     assertThat(jobDir).doesNotExist();
-    assertThat(refreshed).isEmpty();
+    assertThat(refreshed).hasSize(1);
+    assertThat(refreshed.get(0).files().values()).allMatch(f -> f.state() == FileState.SENT);
   }
 
   @Test
@@ -235,7 +236,7 @@ class RetentionSweeperTest {
   }
 
   @Test
-  void startupDoesNotRefreshAResetJobWhoseDirectoryIsGone() {
+  void startupRefreshesWithTheFinalRecordWhenTheResetJobsDirectoryWasRemoved() {
     JobStore mocked = mock(JobStore.class);
     JobRecord record = new JobRecord("a", 1L, 2L, 3, "T", 1, T0, Map.of());
     when(mocked.jobIds()).thenReturn(List.of("a"));
@@ -245,7 +246,7 @@ class RetentionSweeperTest {
 
     new RetentionSweeper(mocked, refreshed::add, clock).recoverAtStartup();
 
-    assertThat(refreshed).isEmpty();
+    assertThat(refreshed).containsExactly(record);
   }
 
   @Test

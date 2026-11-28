@@ -99,6 +99,15 @@ class JobConfigTest {
   }
 
   @Test
+  void providesOneDeliveryExecutorWithTwoThreads() {
+    runner()
+        .run(context -> {
+          assertThat(context).hasSingleBean(com.video2podcast.job.DeliveryExecutor.class);
+          assertThat(com.video2podcast.job.DeliveryExecutor.THREADS).isEqualTo(2);
+        });
+  }
+
+  @Test
   void worksWithoutTelegram() throws IOException {
     expiredJob();
     runner()

@@ -9,9 +9,9 @@ import com.video2podcast.job.DeliveryService;
 import com.video2podcast.job.FileKind;
 import com.video2podcast.job.FileState;
 import com.video2podcast.job.JobFile;
-import com.video2podcast.job.JobQueue;
 import com.video2podcast.job.JobRecord;
 import com.video2podcast.job.JobStore;
+import com.video2podcast.support.InlineDeliveryExecutor;
 import com.video2podcast.support.MutableClock;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -81,7 +81,8 @@ class TranscriptButtonTest {
                 gateway,
                 new DeliveryService(store, clock),
                 StubAudioPreparer.unchanged(),
-                new JobQueue()));
+                new InlineDeliveryExecutor(),
+                new SummaryButtonRefresher(gateway, store)));
     Instant expires = T0.plus(Duration.ofMinutes(30));
     store.create(
         new JobRecord(

@@ -36,7 +36,7 @@ public class RetentionSweeper {
       try {
         JobStore.Recovered recovered = store.recover(id);
         JobStore.Swept swept = store.sweep(id, clock.instant(), true);
-        if (!swept.expired().isEmpty()) {
+        if (!swept.expired().isEmpty() || swept.removed()) {
           buttons.refresh(swept.job());
         } else if (recovered.recovery() == JobStore.Recovery.RESET && !swept.removed()) {
           buttons.refresh(swept.job() == null ? recovered.job() : swept.job());
@@ -54,7 +54,7 @@ public class RetentionSweeper {
     for (String id : ids()) {
       try {
         JobStore.Swept swept = store.sweep(id, clock.instant(), false);
-        if (!swept.expired().isEmpty()) {
+        if (!swept.expired().isEmpty() || swept.removed()) {
           buttons.refresh(swept.job());
         }
       } catch (RuntimeException e) {

@@ -3,6 +3,7 @@ package com.video2podcast.bot;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
 import org.telegram.telegrambots.meta.api.methods.send.SendAudio;
 import org.telegram.telegrambots.meta.api.methods.send.SendDocument;
@@ -64,7 +65,20 @@ public class TelegramClientGateway implements TelegramGateway {
             .messageId(messageId)
             .replyMarkup(markup)
             .build();
-    call(() -> client.execute(request));
+    try {
+      call(() -> client.execute(request));
+    } catch (TelegramGatewayException e) {
+      // The keyboard already shows this state: the edit is a success, not a failure.
+      if (!isNotModified(e)) {
+        throw e;
+      }
+    }
+  }
+
+  private static boolean isNotModified(TelegramGatewayException e) {
+    Throwable cause = e.getCause();
+    String message = cause == null ? null : cause.getMessage();
+    return message != null && message.toLowerCase(Locale.ROOT).contains("message is not modified");
   }
 
   @Override

@@ -2,14 +2,15 @@ package com.video2podcast.bot;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.video2podcast.job.DeliveryExecutor;
 import com.video2podcast.job.DeliveryService;
 import com.video2podcast.job.FileKind;
 import com.video2podcast.job.FileState;
 import com.video2podcast.job.JobFile;
-import com.video2podcast.job.JobQueue;
 import com.video2podcast.job.JobRecord;
 import com.video2podcast.job.JobStore;
 import com.video2podcast.job.JobStoreException;
+import com.video2podcast.support.InlineDeliveryExecutor;
 import com.video2podcast.support.MutableClock;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -19,6 +20,9 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -48,7 +52,8 @@ class DeliveryCallbackHandlerTest {
             gateway,
             new DeliveryService(store, clock),
             StubAudioPreparer.unchanged(),
-            new JobQueue());
+            new InlineDeliveryExecutor(),
+            new SummaryButtonRefresher(gateway, store));
     create(SUMMARY);
   }
 
@@ -279,7 +284,12 @@ class DeliveryCallbackHandlerTest {
           }
         };
 
-    new DeliveryCallbackHandler(gateway, broken, StubAudioPreparer.unchanged(), new JobQueue())
+    new DeliveryCallbackHandler(
+            gateway,
+            broken,
+            StubAudioPreparer.unchanged(),
+            new InlineDeliveryExecutor(),
+            new SummaryButtonRefresher(gateway, store))
         .handle(tap(OWNER, ID));
 
     assertThat(answerTexts()).containsExactly("Something went wrong, please try again.");
@@ -296,7 +306,12 @@ class DeliveryCallbackHandlerTest {
           }
         };
 
-    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), new JobQueue())
+    new DeliveryCallbackHandler(
+            gateway,
+            failing,
+            StubAudioPreparer.unchanged(),
+            new InlineDeliveryExecutor(),
+            new SummaryButtonRefresher(gateway, store))
         .handle(tap(OWNER, ID));
 
     assertThat(gateway.documents).hasSize(1);
@@ -316,7 +331,12 @@ class DeliveryCallbackHandlerTest {
           }
         };
 
-    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), new JobQueue())
+    new DeliveryCallbackHandler(
+            gateway,
+            failing,
+            StubAudioPreparer.unchanged(),
+            new InlineDeliveryExecutor(),
+            new SummaryButtonRefresher(gateway, store))
         .handle(tap(OWNER, ID));
 
     assertThat(gateway.messages).hasSize(1);
@@ -340,5 +360,77 @@ class DeliveryCallbackHandlerTest {
     handler.handle(tap(OWNER, ID));
 
     assertThat(labels()).last().isEqualTo("Download audio|Transcript sent");
+  }
+
+  @Test
+  void aRejectedSubmissionReleasesTheTranscriptRefreshesAndTellsTheUser() {
+    DeliveryExecutor closed =
+        new DeliveryExecutor() {
+          @Override
+          public void submit(Runnable task) {
+            throw new RejectedExecutionException("closed");
+          }
+        };
+    DeliveryCallbackHandler rejecting =
+        new DeliveryCallbackHandler(
+            gateway,
+            new DeliveryService(store, clock),
+            StubAudioPreparer.unchanged(),
+            closed,
+            new SummaryButtonRefresher(gateway, store));
+
+    rejecting.handle(tap(OWNER, ID));
+
+    assertThat(transcriptState()).isEqualTo(FileState.AVAILABLE);
+    assertThat(gateway.documents).isEmpty();
+    assertThat(labels()).last().isEqualTo("Download audio|Download transcript");
+    assertThat(gateway.messages)
+        .singleElement()
+        .satisfies(m ->
+            assertThat(m.html())
+                .isEqualTo("Could not send the transcript. Tap the button to try again."));
+  }
+
+  @Test
+  void theTapReturnsWhileTheUploadIsStillRunningOnADeliveryThread() throws Exception {
+    CountDownLatch uploading = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    RecordingGateway slow =
+        new RecordingGateway() {
+          @Override
+          public void sendDocument(long chatId, Path file, String fileName, String caption) {
+            uploading.countDown();
+            try {
+              release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            super.sendDocument(chatId, file, fileName, caption);
+          }
+        };
+    try (DeliveryExecutor real = new DeliveryExecutor()) {
+      DeliveryCallbackHandler async =
+          new DeliveryCallbackHandler(
+              slow,
+              new DeliveryService(store, clock),
+              StubAudioPreparer.unchanged(),
+              real,
+              new SummaryButtonRefresher(slow, store));
+
+      async.handle(tap(OWNER, ID));
+
+      assertThat(uploading.await(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(slow.answers)
+          .extracting(RecordingGateway.Answer::text)
+          .containsExactly("Sending transcript…");
+      assertThat(transcriptState()).isEqualTo(FileState.SENDING);
+      assertThat(slow.documents).isEmpty();
+      release.countDown();
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (transcriptState() != FileState.SENT && System.nanoTime() < deadline) {
+        Thread.onSpinWait();
+      }
+      assertThat(transcriptState()).isEqualTo(FileState.SENT);
+    }
   }
 }

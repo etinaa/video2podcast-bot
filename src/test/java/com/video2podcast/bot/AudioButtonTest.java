@@ -2,12 +2,12 @@ package com.video2podcast.bot;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.video2podcast.job.DeliveryExecutor;
 import com.video2podcast.job.DeliveryService;
 import com.video2podcast.job.FileKind;
 import com.video2podcast.job.FileState;
 import com.video2podcast.job.JobFailure;
 import com.video2podcast.job.JobFile;
-import com.video2podcast.job.JobQueue;
 import com.video2podcast.job.JobRecord;
 import com.video2podcast.job.JobStore;
 import com.video2podcast.media.PreparedAudio;
@@ -22,7 +22,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.RejectedExecutionException;
@@ -44,17 +43,16 @@ class AudioButtonTest {
   private static final int SUMMARY = 701;
 
   /** Keeps the tasks until the test runs them, like a worker that is busy with another job. */
-  private static final class HeldQueue extends JobQueue {
+  private static final class HeldQueue extends DeliveryExecutor {
     final List<Runnable> tasks = new CopyOnWriteArrayList<>();
     boolean reject;
 
     @Override
-    public CompletableFuture<Void> submit(Runnable task) {
+    public void submit(Runnable task) {
       if (reject) {
         throw new RejectedExecutionException("closed");
       }
       tasks.add(task);
-      return new CompletableFuture<>();
     }
 
     void runAll() {
@@ -80,8 +78,12 @@ class AudioButtonTest {
     create("Budget meeting", SUMMARY);
   }
 
+  private SummaryButtonRefresher refresher() {
+    return new SummaryButtonRefresher(gateway, store);
+  }
+
   private DeliveryCallbackHandler handler(StubAudioPreparer preparer) {
-    return new DeliveryCallbackHandler(gateway, delivery, preparer, queue);
+    return new DeliveryCallbackHandler(gateway, delivery, preparer, queue, refresher());
   }
 
   private void create(String title, Integer summaryMessageId) throws IOException {
@@ -373,6 +375,51 @@ class AudioButtonTest {
   }
 
   @Test
+  void theOutputIsGoneBeforeTheClaimIsReleasedSoARetryCannotLoseItsFile() throws Exception {
+    java.util.concurrent.CountDownLatch inNotice = new java.util.concurrent.CountDownLatch(1);
+    java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+    Path out = source.resolveSibling("out.m4a");
+    RecordingGateway holding =
+        new RecordingGateway() {
+          @Override
+          public int sendMessage(long chatId, String html, List<InlineButton> buttons) {
+            inNotice.countDown();
+            try {
+              release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            return super.sendMessage(chatId, html, buttons);
+          }
+        };
+    holding.failAudio = true;
+    DeliveryCallbackHandler handler =
+        new DeliveryCallbackHandler(
+            holding,
+            delivery,
+            encoding(Mode.CONVERTED, 128),
+            queue,
+            new SummaryButtonRefresher(holding, store));
+    handler.handle(tap(OWNER));
+    java.util.concurrent.CompletableFuture<Void> first =
+        java.util.concurrent.CompletableFuture.runAsync(queue::runAll);
+    assertThat(inNotice.await(10, TimeUnit.SECONDS)).isTrue();
+
+    // The first attempt is held in its failure notice. Its output must already be gone, and the
+    // claim already free, so a retry may now write its own out.m4a without the old attempt
+    // deleting it later.
+    assertThat(Files.exists(out)).isFalse();
+    assertThat(state(FileKind.AUDIO)).isEqualTo(FileState.AVAILABLE);
+    holding.failAudio = false;
+    handler.handle(tap(OWNER));
+    Files.writeString(out, "retry output");
+    release.countDown();
+    first.get(10, TimeUnit.SECONDS);
+
+    assertThat(out).hasContent("retry output");
+  }
+
+  @Test
   void aRejectedUploadOfTheSourceKeepsTheSource() {
     gateway.failAudio = true;
     handler(StubAudioPreparer.unchanged()).handle(tap(OWNER));
@@ -417,7 +464,7 @@ class AudioButtonTest {
             throw new IllegalStateException("disk");
           }
         };
-    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), queue)
+    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), queue, refresher())
         .handle(tap(OWNER));
 
     queue.runAll();
@@ -429,7 +476,7 @@ class AudioButtonTest {
   }
 
   @Test
-  void aFailureToReleaseStillRestoresTheButtonAndTellsTheUser() {
+  void aFailureToReleaseStillRefreshesTheButtonFromTheStoreAndTellsTheUser() {
     gateway.failAudio = true;
     DeliveryService failing =
         new DeliveryService(store, clock) {
@@ -438,12 +485,12 @@ class AudioButtonTest {
             throw new IllegalStateException("disk");
           }
         };
-    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), queue)
+    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), queue, refresher())
         .handle(tap(OWNER));
 
     queue.runAll();
 
-    assertThat(labels()).last().isEqualTo("Download audio|Download transcript");
+    assertThat(labels()).last().isEqualTo("Preparing audio…|Download transcript");
     assertThat(gateway.messages).hasSize(1);
   }
 
@@ -470,7 +517,7 @@ class AudioButtonTest {
           }
         };
 
-    new DeliveryCallbackHandler(gateway, broken, StubAudioPreparer.unchanged(), queue)
+    new DeliveryCallbackHandler(gateway, broken, StubAudioPreparer.unchanged(), queue, refresher())
         .handle(tap(OWNER));
 
     assertThat(answers()).containsExactly("Something went wrong, please try again.");
@@ -507,7 +554,8 @@ class AudioButtonTest {
           }
         };
     DeliveryCallbackHandler handler =
-        new DeliveryCallbackHandler(gateway, racing, StubAudioPreparer.unchanged(), queue);
+        new DeliveryCallbackHandler(
+            gateway, racing, StubAudioPreparer.unchanged(), queue, refresher());
     Thread first = new Thread(() -> handler.handle(tap(OWNER)));
     Thread second = new Thread(() -> handler.handle(tap(OWNER)));
 
@@ -542,7 +590,8 @@ class AudioButtonTest {
             }
           };
 
-      new DeliveryCallbackHandler(gateway, changing, StubAudioPreparer.unchanged(), queue)
+      new DeliveryCallbackHandler(
+              gateway, changing, StubAudioPreparer.unchanged(), queue, refresher())
           .handle(tap(OWNER));
 
       String label = transcript == FileState.SENT ? "Transcript sent" : "Sending transcript…";
@@ -567,7 +616,8 @@ class AudioButtonTest {
             }
           };
       DeliveryCallbackHandler handler =
-          new DeliveryCallbackHandler(gateway, changing, StubAudioPreparer.unchanged(), queue);
+          new DeliveryCallbackHandler(
+              gateway, changing, StubAudioPreparer.unchanged(), queue, refresher());
       handler.handle(tap(OWNER));
       queue.runAll();
 

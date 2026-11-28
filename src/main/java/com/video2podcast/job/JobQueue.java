@@ -13,8 +13,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Runs tasks one at a time, in the order they were submitted. The local models are the bottleneck,
- * so summaries and audio preparation share this one worker. A task that throws is logged and does
- * not stop the tasks behind it.
+ * so summaries and deferred retries share this one worker. Deliveries run on {@link
+ * DeliveryExecutor}. A task that throws is logged and does not stop the tasks behind it.
  */
 public class JobQueue implements AutoCloseable {
 
