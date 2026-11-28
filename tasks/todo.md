@@ -423,15 +423,17 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: TD7
   - Files: `media/YtDlpClient.java`, new `media/LogMask.java`, `media/FfmpegRunner.java` (the shared log helper, two lines), unit tests (`LogMaskTest`, `YtDlpClientTest`, `FfmpegRunnerTest`)
 
-- [ ] **TD16 [debt]: Delivery off the update thread, buttons from the current state, audio not behind whole jobs** (M)
+- [~] **TD16 [debt]: Delivery off the update thread, buttons from the current state, audio not behind whole jobs** (M)
   - Why: review 2026-11-26, findings 4, 5, 7. The transcript upload runs on the single update thread, so all users wait. Button edits use a stale job snapshot, so parallel audio and transcript deliveries can leave "Preparing audio…" or "Sending transcript…" for good. The audio send waits in the job queue behind whole videos, and a restart in that window loses it silently.
+  - Type: product task (owner, 2026-11-28): the full team.
   - Acceptance:
-    - Uploads run on their own executor; links, taps and Approve/Deny are answered while an upload is in progress.
+    - Deliveries (audio preparation and send, transcript send) run on their own executor with 2 threads for all users, the rest queued in tap order (owner, 2026-11-28); links, taps and Approve/Deny are answered while an upload is in progress.
+    - An audio tap does not wait for a running video job, and a video job does not wait for a delivery.
     - Every button edit is built from the current job record, and edits for one job are applied in order; a delivered file never shows its button again, and no button stays in "Preparing…"/"Sending…" after the send ended.
-    - An audio tap does not wait for a running video job. After a restart, a send that was in progress is released and the button is available again.
-  - Verify: `./mvnw verify` (unit tests for ordering; functional tests for a slow upload and for both buttons tapped at once).
+    - After a restart, a send that was in progress is released: the bot edits the summary message so the button shows its normal text again; nothing is resent and no extra message is sent (owner, 2026-11-28).
+  - Verify: `./mvnw verify` (unit tests for ordering; functional tests for a slow upload while other updates are answered, both buttons tapped at once, an audio tap during a running video job, and the restart release).
   - Depends on: T12, T13, T14
-  - Files: `bot/DeliveryCallbackHandler.java`, `job/*` (delivery claim, restart recovery), config, tests
+  - Files: `bot/DeliveryCallbackHandler.java`, `job/DeliveryService.java`, `job/JobStore.java` (restart recovery), `config/*`, unit tests, `src/features`, `src/it`
 
 - [ ] **TD17 [debt]: One yt-dlp call with a file size limit** (M)
   - Why: review 2026-11-26, findings 8, 9. yt-dlp runs twice per job (metadata, then download), and nothing limits the download size, so a source with no audio-only format can fill the disk.
