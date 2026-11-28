@@ -87,10 +87,12 @@ Then, for each build and start:
 podman machine start                       # once per boot, if the machine is not running
 cp .env.example .env                       # then set TELEGRAM_BOT_TOKEN and ADMIN_USER_ID
 podman compose build                       # build the image
-podman compose up -d                       # start the bot (or: podman compose up -d --build)
+podman compose up -d                       # start the bot
 podman compose logs -f bot                 # follow the logs
 podman compose down                        # stop and remove the container (volumes stay)
 ```
+
+To rebuild and restart after a code change, use `podman compose up -d --build --force-recreate`. `podman-compose` keeps the old container when only the image changed, so without `--force-recreate` the container stays on the old image (checked 2026-11-26).
 
 Only one bot may poll Telegram per token. Stop `./run.sh` before `podman compose up`, and the other way round.
 
@@ -102,7 +104,7 @@ Settings are read from `.env`; `.env.example` lists every variable with its defa
 
 ```bash
 podman compose build --no-cache
-podman compose up -d
+podman compose up -d --force-recreate     # podman-compose keeps the old container when only the image changed
 podman compose exec bot yt-dlp --version   # the version now in the container
 ```
 

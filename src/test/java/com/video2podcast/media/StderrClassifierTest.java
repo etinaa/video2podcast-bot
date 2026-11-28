@@ -16,6 +16,23 @@ class StderrClassifierTest {
   }
 
   @Test
+  void ageMatchesOnlyAsWholeWord() {
+    assertThat(StderrClassifier.classify("Sign in to confirm your age")).isEqualTo(Kind.PRIVATE);
+    assertThat(StderrClassifier.classify("This video is age-restricted")).isEqualTo(Kind.PRIVATE);
+    assertThat(StderrClassifier.classify("Age-restricted")).isEqualTo(Kind.PRIVATE);
+    assertThat(StderrClassifier.classify("language")).isNotEqualTo(Kind.PRIVATE);
+    assertThat(StderrClassifier.classify("message")).isNotEqualTo(Kind.PRIVATE);
+  }
+
+  @Test
+  void webpageDownloadErrorIsFailed() {
+    assertThat(
+            StderrClassifier.classify(
+                "ERROR: [youtube] abc: Unable to download webpage: HTTP Error 429"))
+        .isEqualTo(Kind.FAILED);
+  }
+
+  @Test
   void unsupportedUrl() {
     assertThat(StderrClassifier.classify("ERROR: Unsupported URL: x")).isEqualTo(Kind.UNSUPPORTED);
   }
