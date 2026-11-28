@@ -162,15 +162,15 @@ Feature: Reclaim retained job files and recover downloads after restart
       | audio    | audio      | AUDIO      | TRANSCRIPT | Audio sent    | Transcript expired |
 
   @R4
-  Scenario: Audio claimed before expiry survives a minute tick while queued
-    Given another allowed user's earlier video link is waiting for a held Whisper HTTP response
+  Scenario: Audio claimed before expiry survives a minute tick in the delivery queue
+    Given both delivery slots are occupied by held uploads for other published jobs
     And the user has tapped "audio:11111111-1111-4111-8111-111111111111" on private message 701 in chat 101
     And job.json records AUDIO state "SENDING" and null sentAt
     And the application clock is "2026-11-21T13:00:01Z"
     When the next scheduled minute elapses without any Telegram update
     Then the job directory still contains "source.m4a", "transcript.txt" and "job.json"
     And the TRANSCRIPT entry remains AVAILABLE with expiresAt "2026-11-21T13:00:00Z"
-    When the Whisper mock releases the successful response and the earlier job publishes its summary
+    When the Telegram mock releases the successful uploads occupying both delivery slots
     Then the Telegram mock receives one successful sendAudio for chat 101
     And job.json records AUDIO state "SENT" and nonnull sentAt
 

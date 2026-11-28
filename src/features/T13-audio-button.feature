@@ -110,18 +110,13 @@ Feature: Prepare retained audio on demand and deliver it once
       | exits with code 0 but writes an empty output |
 
   @R5
-  Scenario: Audio waits behind an earlier link job in the shared queue
+  Scenario: Audio completes independently of an earlier link job
     Given another allowed user's earlier video link is waiting for a held Whisper HTTP response
     When the user taps "audio:11111111-1111-4111-8111-111111111111" on private message 701 in chat 101
     Then the tap is answered with "Preparing audio…" while the Whisper response remains held
-    And the summary keyboard shows "Preparing audio…" and "Download transcript"
-    And job.json records AUDIO state "SENDING" and null sentAt
-    And no delivery audio output or sendAudio upload occurs while the Whisper response remains held
-    When the user taps "audio:11111111-1111-4111-8111-111111111111" on private message 701 in chat 101 again
-    Then the second tap produces only answerCallbackQuery with "Already being sent."
-    When the Whisper mock releases the successful response and the earlier job publishes its summary
-    Then the Telegram mock receives one successful sendAudio for chat 101
+    And the Telegram mock receives one successful sendAudio before the Whisper response is released
     And job.json records AUDIO state "SENT" and nonnull sentAt
+    And the final summary keyboard shows "Audio sent" and "Download transcript"
 
   @R5
   Scenario: A second tap after successful audio delivery does not upload again
@@ -380,13 +375,13 @@ Feature: Prepare retained audio on demand and deliver it once
     And the sendAudio multipart caption is exactly "Compressed to mono AAC, 102 kbps, to fit Telegram's 50 MB limit."
 
   @R5 @R8
-  Scenario: An eligible audio claim completes after expiry passes in the queue
-    Given another allowed user's earlier video link is waiting for a held Whisper HTTP response
+  Scenario: An eligible audio claim completes after expiry passes in the delivery queue
+    Given both delivery slots are occupied by held uploads for other published jobs
     And the AUDIO expiresAt in job.json is "2026-11-19T12:31:00Z"
     And the user has tapped "audio:11111111-1111-4111-8111-111111111111" on private message 701 in chat 101
     And job.json records AUDIO state "SENDING" and null sentAt
     And the application clock is "2026-11-19T12:32:00Z"
-    When the Whisper mock releases the successful response and the earlier job publishes its summary
+    When the Telegram mock releases the successful uploads occupying both delivery slots
     Then the Telegram mock receives one successful sendAudio for chat 101
     And job.json records AUDIO state "SENT" and sentAt "2026-11-19T12:32:00Z"
     And the AUDIO expiresAt in job.json is still "2026-11-19T12:31:00Z"
