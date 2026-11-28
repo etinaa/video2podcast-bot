@@ -221,6 +221,10 @@ public class AudioAssertionSteps {
   @Then("the Telegram mock receives one successful sendAudio")
   @Then("the Telegram mock receives one successful sendAudio for chat 101")
   public void success() {
+    if (w.concurrency != null) {
+      new DeliveryConcurrencySteps(w).successful("sendAudio", 101);
+      return;
+    }
     assertThat(w.calls("sendAudio")).hasSize(1);
     assertThat(w.uploadSuccess).isNotNull();
     assertThat(w.audio.part("chat_id")).isEqualTo("101");
@@ -348,7 +352,10 @@ public class AudioAssertionSteps {
 
   @Then("the summary keyboard shows {string} and {string}")
   public void keyboard(String audio, String transcript) {
-    w.labels(w.calls("editMessageReplyMarkup").getLast(), audio, transcript);
+    if (w.concurrency != null) w.concurrency.labels(audio, transcript);
+    else
+      PipelineWorld.until(
+          () -> w.labels(w.calls("editMessageReplyMarkup").getLast(), audio, transcript));
   }
 
   @Then(
@@ -415,13 +422,16 @@ public class AudioAssertionSteps {
   @Then(
       "the Telegram mock receives one successful sendDocument while the Whisper response remains held")
   public void transcriptWhileQueued() {
-    held();
-    assertThat(w.calls("sendDocument")).hasSize(1);
-    assertThat(
-            w.telegram.getAllServeEvents().stream()
-                .filter(e -> e.getRequest().getUrl().endsWith("/senddocument")))
-        .singleElement()
-        .satisfies(e -> assertThat(e.getResponse().getStatus()).isEqualTo(200));
+    PipelineWorld.until(() -> {
+      held();
+      assertThat(w.calls("sendDocument")).hasSize(1);
+      assertThat(
+              w.telegram.getAllServeEvents().stream()
+                  .filter(e -> e.getRequest().getUrl().endsWith("/senddocument")))
+          .singleElement()
+          .satisfies(e -> assertThat(e.getResponse().getStatus()).isEqualTo(200));
+    });
+    w.awaitTranscript();
   }
 
   @Then("the final summary keyboard shows {string} and {string}")

@@ -68,6 +68,10 @@ public class RetentionSetupSteps {
 
   @When("the next scheduled minute elapses without any Telegram update")
   public void tick() throws Exception {
+    if (w.concurrency != null && w.concurrency.editHeld()) {
+      w.concurrency.tickDuringEdit();
+      return;
+    }
     support().tick();
   }
 
@@ -89,7 +93,12 @@ public class RetentionSetupSteps {
       pipeline.deferred.restart();
       return;
     }
-    support().restart();
+    if (w.context == null) {
+      support().restartBefore = w.snapshot();
+      support().restartCommandCount = support().commands.size();
+      support().restarting = true;
+      w.start();
+    } else support().restart();
   }
 
   @When("the application restarts twice using the same work directory and access store")

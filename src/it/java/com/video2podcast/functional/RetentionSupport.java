@@ -58,6 +58,7 @@ final class RetentionSupport {
     restartCommandCount = commands.size();
     accessBefore = Files.readAllBytes(w.root.resolve("allowed-users.json"));
     if (w.sentinel != null) sentinelBefore = Files.readAllBytes(w.sentinel);
+    schedule.shutdown();
     w.context.close();
     w.context = null;
     restarting = true;

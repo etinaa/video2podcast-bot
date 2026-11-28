@@ -52,6 +52,7 @@ public class TranscriptWorld implements AutoCloseable {
   Path root, dir, sentinel;
   AudioSupport audio;
   RetentionSupport retention;
+  DeliveryConcurrencySupport concurrency;
   boolean active, hold, drop, rejectAnswer, persistedStartup;
   int rejectUpload, rejectEdit, tapStart;
   long user = 101, admin = 999;
@@ -109,7 +110,22 @@ public class TranscriptWorld implements AutoCloseable {
     retention = new RetentionSupport(this);
   }
 
+  @Before(value = "@TD16", order = 10)
+  public void beginConcurrency(io.cucumber.java.Scenario scenario) throws Exception {
+    beginRetention();
+    concurrency = new DeliveryConcurrencySupport(this);
+    concurrency.childMode =
+        scenario
+            .getName()
+            .equals("Startup discards queued delivery intent and permits a fresh tap");
+  }
+
   void start() {
+    if (concurrency != null) concurrency.seedAccess();
+    if (concurrency != null && concurrency.childMode) {
+      concurrency.startChild();
+      return;
+    }
     assertThat(active)
         .as("retained-job scenario is active before starting its application")
         .isTrue();
@@ -142,14 +158,16 @@ public class TranscriptWorld implements AutoCloseable {
               if (retention != null)
                 c.getBeanFactory().registerSingleton("retentionSchedule", retention.schedule);
               ProcessRunner runner =
-                  retention != null
-                      ? retention::run
-                      : audio == null
-                          ? (command, timeout) -> {
-                            throw new AssertionError(
-                                "Transcript tap invoked a media process: " + command);
-                          }
-                          : audio::run;
+                  concurrency != null
+                      ? concurrency::run
+                      : retention != null
+                          ? retention::run
+                          : audio == null
+                              ? (command, timeout) -> {
+                                throw new AssertionError(
+                                    "Transcript tap invoked a media process: " + command);
+                              }
+                              : audio::run;
               c.getBeanFactory().registerSingleton("retainedFixtureProcesses", runner);
               c.getBeanFactory()
                   .registerSingleton(
@@ -248,6 +266,10 @@ public class TranscriptWorld implements AutoCloseable {
     Update update = PipelineWorld.JSON.treeToValue(node, Update.class);
     if (retention != null)
       retention.uploadMethod = data.startsWith("audio:") ? "sendaudio" : "senddocument";
+    if (concurrency != null) {
+      concurrency.tap(update);
+      return;
+    }
     boolean awaitFirstUpload = hold && releaseUpload.getCount() != 0 && pending.isEmpty();
     Future<?> task = updates.submit(() -> bot().consume(update));
     pending.add(task);
@@ -257,13 +279,43 @@ public class TranscriptWorld implements AutoCloseable {
           .isTrue();
     } else task.get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
     if (audio != null) audio.afterTap(data);
+    if (!hold
+        && data.startsWith("transcript:")
+        && tapCalls().stream()
+            .anyMatch(c ->
+                c.method().equals("answercallbackquery")
+                    && c.json().path("text").asText().equals("Sending transcript…")))
+      awaitTranscript();
   }
 
   void finishUpload() throws Exception {
+    if (concurrency != null) {
+      concurrency.releaseHeldUploads();
+      return;
+    }
     releaseUpload.countDown();
     for (Future<?> task : pending) task.get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
     if (retention != null) retention.awaitUpload();
     else if (audio != null) audio.awaitDelivery();
+    else awaitTranscript();
+  }
+
+  void awaitTranscript() {
+    PipelineWorld.until(() -> {
+      try {
+        String state = file("TRANSCRIPT").path("state").asText();
+        assertThat(state).isIn("SENT", "AVAILABLE");
+        if (state.equals("AVAILABLE"))
+          assertThat(calls("sendMessage"))
+              .anySatisfy(c ->
+                  assertThat(c.json().path("text").asText())
+                      .isEqualTo("Could not send the transcript. Tap the button to try again."));
+        else if (job().hasNonNull("summaryMessageId"))
+          assertThat(calls("editMessageReplyMarkup")).hasSizeGreaterThanOrEqualTo(2);
+      } catch (Exception e) {
+        throw new AssertionError(e);
+      }
+    });
   }
 
   List<Call> calls(String method) {
@@ -342,9 +394,10 @@ public class TranscriptWorld implements AutoCloseable {
     assertThat(r.getPart("caption")).isNull();
   }
 
-  @After(value = "@T12 or @T13 or @T14", order = 100)
+  @After(value = "@T12 or @T13 or @T14 or @TD16", order = 100)
   public void close() {
     active = false;
+    if (concurrency != null) concurrency.close();
     releaseUpload.countDown();
     if (retention != null) retention.releaseDownload.countDown();
     if (audio != null) audio.releaseWhisper.countDown();
@@ -356,6 +409,8 @@ public class TranscriptWorld implements AutoCloseable {
       updates.shutdownNow();
     }
     if (context != null) {
+      // The test scheduler waits on a fixture permit, which must not delay Spring shutdown.
+      if (retention != null) retention.schedule.shutdown();
       context.close();
       context = null;
     }
@@ -428,6 +483,7 @@ public class TranscriptWorld implements AutoCloseable {
         persisted = null;
       }
       events.add(new Call(method, request, persisted));
+      if (concurrency != null) return concurrency.response(request, method);
       if (method.equals(
           retention != null
               ? retention.uploadMethod

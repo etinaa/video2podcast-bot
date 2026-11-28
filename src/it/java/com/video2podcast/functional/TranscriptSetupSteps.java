@@ -70,9 +70,10 @@ public class TranscriptSetupSteps {
 
   @Given("the Telegram mock has received the document upload and holds its response")
   public void held() {
-    assertThat(w.uploadReceived.getCount()).isZero();
+    if (w.concurrency != null) w.concurrency.assertHeld("document", 101);
+    PipelineWorld.until(() -> assertThat(w.uploadReceived.getCount()).isZero());
     assertThat(w.releaseUpload.getCount()).isEqualTo(1);
-    assertThat(w.pending.getFirst().isDone()).isFalse();
+    // The upload is held at HTTP; the update-handler future now finishes independently.
   }
 
   @When("the Telegram mock releases the successful upload response")
@@ -90,6 +91,7 @@ public class TranscriptSetupSteps {
   public void other(long id) {
     w.allowed.add(id);
     assertThat(id).isNotEqualTo(w.admin);
+    if (w.concurrency != null) w.concurrency.allow(id);
   }
 
   @Given("Telegram user {long} is allowed and is the bot administrator")
@@ -100,9 +102,11 @@ public class TranscriptSetupSteps {
 
   @Given("user {long} has been removed from the allowlist and is not the bot administrator")
   public void revoked(long id) {
-    assertThat(w.context).isNull();
+    if (w.concurrency == null) assertThat(w.context).isNull();
     assertThat(id).isNotEqualTo(w.admin);
     w.allowed.remove(id);
+    if (w.concurrency != null && w.concurrency.started())
+      w.concurrency.update(Updates.privateMessage(w.admin, "/deny " + id));
   }
 
   @Given("the TRANSCRIPT expiresAt in job.json is {string}")

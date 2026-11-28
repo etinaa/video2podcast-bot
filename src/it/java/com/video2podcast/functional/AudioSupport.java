@@ -45,7 +45,8 @@ final class AudioSupport implements AutoCloseable {
   }
 
   void source(String name, boolean oversized, long padded) throws Exception {
-    assertThat(w.context).as("source fixture before startup").isNull();
+    if (w.concurrency == null) assertThat(w.context).as("source fixture before startup").isNull();
+    else assertThat(w.file("AUDIO").path("state").asText()).isEqualTo("AVAILABLE");
     source = w.dir.resolve(name);
     Path fixture = fixture(name, oversized);
     Files.copy(fixture, source, StandardCopyOption.REPLACE_EXISTING);

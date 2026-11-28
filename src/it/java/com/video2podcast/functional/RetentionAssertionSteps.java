@@ -97,25 +97,27 @@ public class RetentionAssertionSteps {
 
   @Then("the Telegram mock receives one successful {word} targeting stored chat {long}")
   public void successful(String method, long chat) {
-    assertThat(w.calls(method))
-        .singleElement()
-        .satisfies(c -> {
-          assertThat(c.request().isMultipart()).isTrue();
-          assertThat(c.request().getPart("chat_id").getBody().asString())
-              .isEqualTo(Long.toString(chat));
-          String field = method.equals("sendAudio") ? "audio" : "document";
-          String reference = c.request().getPart(field).getBody().asString();
-          assertThat(reference).startsWith("attach://");
-          assertThat(c.request().getPart(reference.substring(9)).getBody().asBytes())
-              .containsExactly(
-                  r().restartBefore.get(field.equals("audio") ? "source.m4a" : "transcript.txt"));
-        });
-    assertThat(
-            w.telegram.getAllServeEvents().stream()
-                .filter(
-                    e -> e.getRequest().getUrl().endsWith("/" + method.toLowerCase(Locale.ROOT))))
-        .singleElement()
-        .satisfies(e -> assertThat(e.getResponse().getStatus()).isEqualTo(200));
+    PipelineWorld.until(() -> {
+      assertThat(w.calls(method))
+          .singleElement()
+          .satisfies(c -> {
+            assertThat(c.request().isMultipart()).isTrue();
+            assertThat(c.request().getPart("chat_id").getBody().asString())
+                .isEqualTo(Long.toString(chat));
+            String field = method.equals("sendAudio") ? "audio" : "document";
+            String reference = c.request().getPart(field).getBody().asString();
+            assertThat(reference).startsWith("attach://");
+            assertThat(c.request().getPart(reference.substring(9)).getBody().asBytes())
+                .containsExactly(
+                    r().restartBefore.get(field.equals("audio") ? "source.m4a" : "transcript.txt"));
+          });
+      assertThat(
+              w.telegram.getAllServeEvents().stream()
+                  .filter(
+                      e -> e.getRequest().getUrl().endsWith("/" + method.toLowerCase(Locale.ROOT))))
+          .singleElement()
+          .satisfies(e -> assertThat(e.getResponse().getStatus()).isEqualTo(200));
+    });
   }
 
   @Then("the summary keyboard offers {string} and {string} after any recovery edit")

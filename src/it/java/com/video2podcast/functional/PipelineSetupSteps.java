@@ -49,6 +49,11 @@ public class PipelineSetupSteps {
 
   @Given("the Whisper and Ollama mocks return successful answers")
   public void success() {
+    if (transcript != null && transcript.concurrency != null) {
+      assertThat(transcript.audio).as("TD16 audio/process fixture is initialized").isNotNull();
+      transcript.audio.releaseWhisper.countDown();
+      return;
+    }
     w.defaultWhisper =
         Answer.json(PipelineWorld.stringify(Map.of("text", w.transcript, "language", "english")));
     w.defaultOllama = null;
