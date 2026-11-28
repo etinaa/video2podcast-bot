@@ -75,6 +75,8 @@ The owner has already approved the task, the global limit of two, and startup re
 
 Inherited audio queue scenarios in T13 and T14 are updated to reflect delivery capacity instead of a held video. Historical requirements in those task folders describe their original delivery and are superseded by this delta for queue behavior and current-state rendering.
 
+The inherited T13 sibling-delivery scenario holds both an earlier video's Whisper response and the audio upload response. It observes audio upload arrival before the transcript tap; transcript success must leave AUDIO `SENDING` with null `sentAt` and the keyboard `Preparing audio…` / `Transcript sent`. Only then does it release the audio response and await successful sendAudio, followed by releasing Whisper and awaiting the earlier summary. The final both-sent keyboard and retained-file checks remain. A held video alone cannot establish that audio is still in progress under TD16 (Q-tester-2).
+
 ## Out of scope
 
 Durable delivery replay, automatic post-restart resend, new queue limits/rejection UI, per-user priorities, configurable worker count, cancellation UI, automatic retry of failed markup edits, upload API changes, parallel video processing, media optimization from TD17/TD18, new dependencies and implementation/commits by Analyst.

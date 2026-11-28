@@ -1,0 +1,1382 @@
+diff --git a/src/it/java/com/video2podcast/functional/AudioAssertionSteps.java b/src/it/java/com/video2podcast/functional/AudioAssertionSteps.java
+index dd33289..116c5e3 100644
+--- a/src/it/java/com/video2podcast/functional/AudioAssertionSteps.java
++++ b/src/it/java/com/video2podcast/functional/AudioAssertionSteps.java
+@@ -221,6 +221,10 @@ public class AudioAssertionSteps {
+   @Then("the Telegram mock receives one successful sendAudio")
+   @Then("the Telegram mock receives one successful sendAudio for chat 101")
+   public void success() {
++    if (w.concurrency != null) {
++      new DeliveryConcurrencySteps(w).successful("sendAudio", 101);
++      return;
++    }
+     assertThat(w.calls("sendAudio")).hasSize(1);
+     assertThat(w.uploadSuccess).isNotNull();
+     assertThat(w.audio.part("chat_id")).isEqualTo("101");
+@@ -348,7 +352,10 @@ public class AudioAssertionSteps {
+ 
+   @Then("the summary keyboard shows {string} and {string}")
+   public void keyboard(String audio, String transcript) {
+-    w.labels(w.calls("editMessageReplyMarkup").getLast(), audio, transcript);
++    if (w.concurrency != null) w.concurrency.labels(audio, transcript);
++    else
++      PipelineWorld.until(
++          () -> w.labels(w.calls("editMessageReplyMarkup").getLast(), audio, transcript));
+   }
+ 
+   @Then(
+@@ -415,13 +422,16 @@ public class AudioAssertionSteps {
+   @Then(
+       "the Telegram mock receives one successful sendDocument while the Whisper response remains held")
+   public void transcriptWhileQueued() {
+-    held();
+-    assertThat(w.calls("sendDocument")).hasSize(1);
+-    assertThat(
+-            w.telegram.getAllServeEvents().stream()
+-                .filter(e -> e.getRequest().getUrl().endsWith("/senddocument")))
+-        .singleElement()
+-        .satisfies(e -> assertThat(e.getResponse().getStatus()).isEqualTo(200));
++    PipelineWorld.until(() -> {
++      held();
++      assertThat(w.calls("sendDocument")).hasSize(1);
++      assertThat(
++              w.telegram.getAllServeEvents().stream()
++                  .filter(e -> e.getRequest().getUrl().endsWith("/senddocument")))
++          .singleElement()
++          .satisfies(e -> assertThat(e.getResponse().getStatus()).isEqualTo(200));
++    });
++    w.awaitTranscript();
+   }
+ 
+   @Then("the final summary keyboard shows {string} and {string}")
+diff --git a/src/it/java/com/video2podcast/functional/AudioSupport.java b/src/it/java/com/video2podcast/functional/AudioSupport.java
+index 4983439..0063870 100644
+--- a/src/it/java/com/video2podcast/functional/AudioSupport.java
++++ b/src/it/java/com/video2podcast/functional/AudioSupport.java
+@@ -45,7 +45,8 @@ final class AudioSupport implements AutoCloseable {
+   }
+ 
+   void source(String name, boolean oversized, long padded) throws Exception {
+-    assertThat(w.context).as("source fixture before startup").isNull();
++    if (w.concurrency == null) assertThat(w.context).as("source fixture before startup").isNull();
++    else assertThat(w.file("AUDIO").path("state").asText()).isEqualTo("AVAILABLE");
+     source = w.dir.resolve(name);
+     Path fixture = fixture(name, oversized);
+     Files.copy(fixture, source, StandardCopyOption.REPLACE_EXISTING);
+diff --git a/src/it/java/com/video2podcast/functional/DeliveryConcurrencySteps.java b/src/it/java/com/video2podcast/functional/DeliveryConcurrencySteps.java
+new file mode 100644
+index 0000000..19e705a
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/DeliveryConcurrencySteps.java
+@@ -0,0 +1,556 @@
++package com.video2podcast.functional;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.node.ObjectNode;
++import io.cucumber.java.en.*;
++import java.nio.file.*;
++import java.util.*;
++import java.util.concurrent.TimeUnit;
++
++/** TD16 scenarios drive Telegram updates and inspect external requests and durable files. */
++public class DeliveryConcurrencySteps {
++  final TranscriptWorld w;
++
++  public DeliveryConcurrencySteps(TranscriptWorld world) {
++    w = world;
++  }
++
++  DeliveryConcurrencySupport c() {
++    return w.concurrency;
++  }
++
++  @Given("both delivery slots are occupied by held uploads for other published jobs")
++  public void occupied() throws Exception {
++    if (w.retention == null) w.retention = new RetentionSupport(w);
++    if (w.concurrency == null) w.concurrency = new DeliveryConcurrencySupport(w);
++    c().occupy();
++  }
++
++  @Given("no video job is running or waiting")
++  public void noVideos() {
++    assertThat(
++            c().submittedUpdates.stream()
++                .filter(u -> u.getMessage() != null)
++                .map(u -> u.getMessage().getText())
++                .filter(t -> t != null && t.startsWith("http")))
++        .isEmpty();
++  }
++
++  @Given("the Telegram mock holds every audio and document upload response independently")
++  public void holdAll() {
++    c().holdEveryUpload = true;
++  }
++
++  @Given("user {long} has tapped {string} on private message {int} in chat {long}")
++  @When("user {long} taps {string} on private message {int} in chat {long}")
++  public void tap(long user, String data, int message, long chat) throws Exception {
++    w.tap(data, user, message, chat, "private");
++  }
++
++  @Given("the Telegram mock has received the audio upload for chat {long} and holds its response")
++  public void heldAudio(long chat) {
++    c().assertHeld("audio", chat);
++  }
++
++  @Given(
++      "the Telegram mock has received the document upload for chat {long} and holds its response")
++  public void heldDocument(long chat) {
++    c().assertHeld("document", chat);
++  }
++
++  @Given("the Telegram mock has received both uploads and holds their responses")
++  @Then("the Telegram mock receives both uploads before either response is released")
++  public void heldBoth() {
++    c().assertHeld("audio", 101);
++    c().assertHeld("document", 101);
++  }
++
++  @Then("the Telegram mock receives both uploads")
++  public void both() {
++    heldBoth();
++  }
++
++  @When("the Telegram mock releases only the successful {word} upload response for chat {long}")
++  public void release(String kind, long chat) {
++    c().resolve(kind, chat, true);
++  }
++
++  @When(
++      "^the Telegram mock resolves the (audio|document) upload for chat 101 with (success|HTTP 400)$")
++  public void resolve(String kind, String outcome) {
++    int before = c().appliedEdits.size();
++    c().resolve(kind, 101, outcome.equals("success"));
++    // Establish completion order by observing the corresponding externally visible final edit.
++    PipelineWorld.until(() ->
++        assertThat(c().appliedEdits.stream().skip(before).toList())
++            .anySatisfy(edit ->
++                assertThat(edit.json().toString())
++                    .contains(
++                        outcome.equals("success")
++                            ? (kind.equals("audio") ? "Audio sent" : "Transcript sent")
++                            : (kind.equals("audio") ? "Download audio" : "Download transcript"))));
++  }
++
++  @When("the Telegram mock releases both successful upload responses")
++  public void releaseBoth() {
++    c().releaseHeldUploads();
++  }
++
++  @When("the Telegram mock releases the successful uploads occupying both delivery slots")
++  public void releaseOccupants() {
++    for (long chat : c().occupyingChats)
++      c().resolve(chat == 505 ? "audio" : "document", chat, true);
++    w.audio.queued = false;
++    // The update stream has already accepted all preceding taps; observe queued work resolving.
++    PipelineWorld.until(() -> {
++      try {
++        assertThat(w.job().path("files").findValuesAsText("state")).doesNotContain("SENDING");
++      } catch (Exception e) {
++        throw new AssertionError(e);
++      }
++    });
++  }
++
++  @Given(
++      "published unexpired jobs {string}, {string} and {string} exist for allowed users 202, 303 and 404 with summary messages 702, 703 and 704 in their private chats")
++  public void jobs(String second, String third, String fourth) throws Exception {
++    c().cloneJob(second, 202, 702);
++    c().cloneJob(third, 303, 703);
++    c().cloneJob(fourth, 404, 704);
++  }
++
++  @Then(
++      "both later taps are answered with their normal progress text while the first two responses remain held")
++  public void laterAnswers() {
++    c().assertHeld("audio", 101);
++    c().assertHeld("document", 202);
++    assertThat(
++            w.calls("answerCallbackQuery").stream()
++                .map(x -> x.json().path("text").asText())
++                .toList())
++        .containsExactly(
++            "Preparing audio…", "Sending transcript…", "Preparing audio…", "Sending transcript…");
++  }
++
++  @Then("both waiting entries in their job.json files are SENDING with null sentAt")
++  public void waitingStates() {
++    c().state(DeliveryConcurrencySupport.THIRD, "AUDIO", "SENDING");
++    c().state(DeliveryConcurrencySupport.FOURTH, "TRANSCRIPT", "SENDING");
++  }
++
++  @Then(
++      "no audio preparation output or upload for chats 303 and 404 occurs while both slots remain held")
++  public void noWaitingWork() {
++    c().remainsAbsent(() -> {
++      for (long chat : List.of(303L, 404L)) noUploadNow(chat);
++      assertThat(
++              w.root.resolve("work").resolve(DeliveryConcurrencySupport.THIRD).resolve("out.m4a"))
++          .doesNotExist();
++      assertThat(w.audio.encodes).isEmpty();
++    });
++  }
++
++  @Then("the Telegram mock receives the audio upload for chat {long} and holds its response")
++  public void nextAudio(long chat) {
++    c().assertHeld("audio", chat);
++  }
++
++  @Then("the Telegram mock receives the document upload for chat {long}")
++  public void nextDocument(long chat) {
++    c().upload("document", chat);
++  }
++
++  @Then("the Telegram mock receives no upload for chat {long} while chats 202 and 303 remain held")
++  public void noOvertake(long chat) {
++    c().assertHeld("document", 202);
++    c().assertHeld("audio", 303);
++    c().remainsAbsent(() -> noUploadNow(chat));
++  }
++
++  @Then("the Telegram mock receives no upload for chat {long} while both slots remain occupied")
++  public void noSaturatedUpload(long chat) {
++    for (long id : c().occupyingChats) c().assertHeld(id == 505 ? "audio" : "document", id);
++    c().remainsAbsent(() -> noUploadNow(chat));
++  }
++
++  @Then("the Telegram mock receives no upload for chat {long}")
++  @Given("the Telegram mock has received no upload for chat {long}")
++  public void noUpload(long chat) {
++    c().remainsAbsent(() -> noUploadNow(chat));
++  }
++
++  void noUploadNow(long chat) {
++    assertThat(c().callsFor("sendAudio", chat)).isEmpty();
++    assertThat(c().callsFor("sendDocument", chat)).isEmpty();
++  }
++
++  @Then("the Telegram mock receives exactly one successful {word} for chat {long}")
++  public void exactlyOne(String method, long chat) {
++    successful(method, chat);
++  }
++
++  @Then("the Telegram mock receives one successful sendDocument for chat {long}")
++  public void documentSuccess(long chat) {
++    successful("sendDocument", chat);
++  }
++
++  void successful(String method, long chat) {
++    PipelineWorld.until(() -> {
++      assertThat(c().callsFor(method, chat)).hasSize(1);
++      assertThat(
++              w.telegram.getAllServeEvents().stream()
++                  .filter(
++                      e -> e.getRequest().getUrl().endsWith("/" + method.toLowerCase(Locale.ROOT)))
++                  .filter(e -> DeliveryConcurrencySupport.chat(e.getRequest()) == chat)
++                  .toList())
++          .singleElement()
++          .satisfies(e -> assertThat(e.getResponse().getStatus()).isEqualTo(200));
++    });
++  }
++
++  @Then(
++      "the second tap produces only answerCallbackQuery with {string} before the held upload response is released")
++  public void duplicate(String answer) {
++    c().assertAnyHeld();
++    w.refusal(answer);
++  }
++
++  @Then("job.json records both AUDIO and TRANSCRIPT entries as {string} with null sentAt")
++  public void bothState(String state) {
++    for (String kind : List.of("AUDIO", "TRANSCRIPT")) c().state(TranscriptWorld.JOB, kind, state);
++  }
++
++  @Then("job.json records both AUDIO and TRANSCRIPT entries as {string} with nonnull sentAt")
++  public void bothSent(String state) {
++    bothState(state);
++  }
++
++  @Then("the AUDIO expiresAt in job.json remains {string}")
++  public void originalExpiry(String expiry) throws Exception {
++    assertThat(w.file("AUDIO").path("expiresAt").asText()).isEqualTo(expiry);
++  }
++
++  @Then("the uploaded bytes form a nonempty M4A with an AAC audio stream and no video stream")
++  public void media() throws Exception {
++    new AudioAssertionSteps(w).media(false);
++  }
++
++  @Then(
++      "the Telegram mock receives one successful sendAudio before the Whisper response is released")
++  public void duringWhisper() {
++    new AudioAssertionSteps(w).held();
++    if (c() == null) PipelineWorld.until(() -> new AudioAssertionSteps(w).success());
++    else successful("sendAudio", 101);
++  }
++
++  @Then("the summary keyboard shows {string} and {string} before the document response is released")
++  public void failedAudio(String audio, String transcript) {
++    c().assertHeld("document", 101);
++    c().labels(audio, transcript);
++  }
++
++  @Then(
++      "after each sent label first appears no later edit for message 701 replaces it with a download or progress label")
++  @Then(
++      "after the sent label first appears no later edit for message 701 replaces it with a download or progress label")
++  public void monotonic() {
++    c().remainsAbsent(() -> {
++      boolean audio = false, transcript = false;
++      for (var edit : c().appliedEdits) {
++        if (edit.json().path("message_id").asInt() != 701) continue;
++        JsonNode row = w.keyboard(edit).path(0);
++        String a = row.path(0).path("text").asText(), t = row.path(1).path("text").asText();
++        if (audio) assertThat(a).isEqualTo("Audio sent");
++        if (transcript) assertThat(t).isEqualTo("Transcript sent");
++        audio |= a.equals("Audio sent");
++        transcript |= t.equals("Transcript sent");
++      }
++    });
++  }
++
++  @Given("the Telegram mock will hold the next reply-markup edit response for message {int}")
++  public void holdEdit(int message) {
++    c().heldEditMessage = message;
++    c().holdNextEdit = true;
++  }
++
++  @Then(
++      "the Telegram mock receives the reply-markup edit with {string} and {string} and holds its response")
++  public void heldEdit(String audio, String transcript) {
++    DeliveryConcurrencySupport.awaitLatch(c().editArrived, "keyboard edit arrived");
++    assertThat(c().editHeld()).isTrue();
++    w.labels(w.calls("editMessageReplyMarkup").getLast(), audio, transcript);
++  }
++
++  @Then(
++      "no second reply-markup request for message {int} arrives while the earlier edit response remains held")
++  public void noLaterEdit(int message) {
++    c().state(TranscriptWorld.JOB, "TRANSCRIPT", "SENT");
++    c().remainsAbsent(() -> {
++      assertThat(c().editHeld()).isTrue();
++      assertThat(
++              w.calls("editMessageReplyMarkup").stream()
++                  .filter(e -> e.json().path("message_id").asInt() == message)
++                  .count())
++          .isEqualTo(c().heldEditIndex);
++    });
++  }
++
++  @When("the Telegram mock releases the successful reply-markup edit response for message {int}")
++  public void releaseEdit(int message) throws Exception {
++    assertThat(message).isEqualTo(c().heldEditMessage);
++    c().releaseEdit.countDown();
++    if (c().scheduled != null) c().scheduled.get(15, TimeUnit.SECONDS);
++  }
++
++  @Given(
++      "the Telegram mock rejects the next progress reply-markup edit for message {int} with HTTP {int} and a Bot API error response")
++  public void rejectEdit(int message, int status) {
++    assertThat(status).isEqualTo(400);
++    c().rejectNextEditMessage = message;
++  }
++
++  @When(
++      "the Telegram mock rejects one occupying upload with HTTP {int} and keeps the other upload held")
++  public void failOccupant(int status) {
++    assertThat(status).isEqualTo(400);
++    c().resolve("audio", 505, false);
++    c().assertHeld("document", 606);
++  }
++
++  @Then(
++      "the Telegram mock receives one successful sendDocument for chat 101 before the other held response is released")
++  public void advancesAfterFailure() {
++    c().assertHeld("document", 606);
++    successful("sendDocument", 101);
++  }
++
++  @Then("the rejected file is AVAILABLE with null sentAt in its job.json")
++  public void released() {
++    c().state(DeliveryConcurrencySupport.SECOND, "AUDIO", "AVAILABLE");
++  }
++
++  @Then("the Telegram mock receives the existing {word} failure notification exactly once")
++  public void failureMessage(String kind) {
++    String text =
++        "Could not send the " + kind.toLowerCase(Locale.ROOT) + ". Tap the button to try again.";
++    PipelineWorld.until(() ->
++        assertThat(
++                c().callsFor("sendMessage", 101).stream()
++                    .filter(e -> e.json().path("text").asText().equals(text))
++                    .toList())
++            .hasSize(1));
++  }
++
++  @Given("job.json is preloaded with {word} state {string} and {word} state {string}")
++  public void terminal(String terminal, String state, String sending, String sendingState)
++      throws Exception {
++    w.retention.state(terminal, state, state.equals("SENT") ? "2026-11-28T11:59:00Z" : null);
++    w.retention.state(sending, sendingState, null);
++  }
++
++  @Then("the {word} entry and its timestamps are unchanged")
++  public void kept(String kind) throws Exception {
++    JsonNode before = PipelineWorld.JSON.readTree(w.retention.restartBefore.get("job.json"));
++    assertThat(w.file(kind)).isEqualTo(before.path("files").path(kind));
++  }
++
++  @Given(
++      "another published unexpired job {string} exists on disk for user {long} with summary message id {int} and both entries SENDING")
++  public void anotherSending(String id, long user, int message) throws Exception {
++    c().cloneJob(id, user, message);
++    Path path = w.root.resolve("work").resolve(id).resolve("job.json");
++    ObjectNode job = (ObjectNode) PipelineWorld.JSON.readTree(Files.readAllBytes(path));
++    for (String kind : List.of("AUDIO", "TRANSCRIPT"))
++      ((ObjectNode) job.path("files").path(kind)).put("state", "SENDING").remove("sentAt");
++    Files.writeString(path, PipelineWorld.stringify(job));
++  }
++
++  @Given(
++      "the Telegram mock rejects reply-markup edits for message {int} with HTTP {int} and a Bot API error response")
++  public void rejectRecovery(int message, int status) {
++    assertThat(status).isEqualTo(400);
++    w.retention.rejectMessage = message;
++  }
++
++  @Then(
++      "both job.json files record both file entries AVAILABLE with their original expiry deadlines")
++  public void recoveredBoth() throws Exception {
++    for (String id : List.of(TranscriptWorld.JOB, DeliveryConcurrencySupport.SECOND)) {
++      for (String kind : List.of("AUDIO", "TRANSCRIPT")) c().state(id, kind, "AVAILABLE");
++      JsonNode job =
++          PipelineWorld.JSON.readTree(
++              Files.readAllBytes(w.root.resolve("work").resolve(id).resolve("job.json")));
++      assertThat(job.path("files").findValuesAsText("expiresAt"))
++          .containsExactly("2026-11-28T13:00:00Z", "2026-11-28T13:00:00Z");
++    }
++  }
++
++  @Then("the Telegram mock receives no sendMessage or editMessageText")
++  public void noChatMessages() {
++    none("sendMessage", "editMessageText");
++  }
++
++  @Then("the Telegram mock receives no sendAudio, sendDocument, sendMessage or editMessageText")
++  public void noWork() {
++    none("sendAudio", "sendDocument", "sendMessage", "editMessageText");
++  }
++
++  @Then(
++      "the Telegram mock receives no editMessageReplyMarkup, sendAudio, sendDocument or sendMessage")
++  public void noEditOrWork() {
++    none("editMessageReplyMarkup", "sendAudio", "sendDocument", "sendMessage");
++  }
++
++  @Then("the Telegram mock receives no sendAudio, sendDocument or sendMessage")
++  public void noUploadOrMessage() {
++    none("sendAudio", "sendDocument", "sendMessage");
++  }
++
++  void none(String... methods) {
++    c().remainsAbsent(() -> noneNow(methods));
++  }
++
++  void noneNow(String... methods) {
++    for (String method : methods) assertThat(w.calls(method)).as(method).isEmpty();
++  }
++
++  @When("user {long} sends a private message with a valid video link")
++  public void video(long user) {
++    c().videoUser = user;
++    c().update(Updates.privateMessage(user, "https://videos.example/new-video"));
++  }
++
++  @Then("user {long} receives a queued acknowledgement before the held upload response is released")
++  @Then(
++      "user {long} receives a queued acknowledgement before either held upload response is released")
++  public void acknowledged(long user) {
++    c().assertAnyHeld();
++    assertThat(c().callsFor("sendMessage", user))
++        .anySatisfy(
++            e -> assertThat(e.json().path("text").asText()).startsWith("Queued: position "));
++  }
++
++  @Then(
++      "user {long}'s queued acknowledgement shows position {int} while both upload responses remain held")
++  public void position(long user, int position) {
++    occupyingHeld();
++    assertThat(c().callsFor("sendMessage", user))
++        .anySatisfy(e ->
++            assertThat(e.json().path("text").asText()).isEqualTo("Queued: position " + position));
++  }
++
++  @Then(
++      "that video publishes its summary with both download buttons before the held upload response is released")
++  @Then(
++      "that video publishes its summary with both download buttons before either held upload response is released")
++  public void summary() {
++    PipelineWorld.until(() ->
++        assertThat(c().callsFor("sendMessage", c().videoUser))
++            .anySatisfy(e -> {
++              JsonNode rows = e.json().path("reply_markup").path("inline_keyboard");
++              assertThat(rows.path(0).path(0).path("text").asText()).isEqualTo("Download audio");
++              assertThat(rows.path(0).path(1).path("text").asText())
++                  .isEqualTo("Download transcript");
++            }));
++    c().assertAnyHeld();
++  }
++
++  @Then("both original upload responses remain held after the summary is published")
++  public void occupyingHeld() {
++    assertThat(c().occupyingChats).hasSize(2);
++    c().assertHeld("audio", 505);
++    c().assertHeld("document", 606);
++  }
++
++  @Given("user {long} is the bot administrator")
++  public void admin(long user) {
++    assertThat(w.admin).isEqualTo(user);
++  }
++
++  @Given("user {long} has a pending access request with owner notification message {int}")
++  public void pending(long user, int message) {
++    c().update(Updates.privateMessage(user, "/start"));
++    assertThat(message).isEqualTo(803);
++    JsonNode access = access();
++    assertThat(access.path("pending").findValuesAsText("id")).contains(Long.toString(user));
++    assertThat(access.path("pending").path(0).path("requestMessageId").asInt()).isEqualTo(message);
++  }
++
++  @Then(
++      "^the access callback is answered and user 303 receives the existing (approval|denial) notification before the held upload response is released$")
++  public void accessNotice(String decision) {
++    c().assertHeld("document", 101);
++    assertThat(w.calls("answerCallbackQuery"))
++        .anySatisfy(
++            e -> assertThat(e.json().path("callback_query_id").asText()).isEqualTo(w.lastCallback));
++    assertThat(c().callsFor("sendMessage", 303))
++        .anySatisfy(e ->
++            assertThat(e.json().path("text").asText())
++                .isEqualTo(
++                    decision.equals("approval")
++                        ? "Access granted. Send me a video link to get started."
++                        : "Your access request was declined."));
++  }
++
++  @Then(
++      "^the access store records user 303 as (allowed with no pending request|denied with no pending request)$")
++  public void accessOutcome(String outcome) {
++    JsonNode access = access();
++    assertThat(access.path("pending").findValuesAsText("id")).doesNotContain("303");
++    assertThat(access.path("users").findValuesAsText("id").contains("303"))
++        .isEqualTo(outcome.startsWith("allowed"));
++    if (outcome.startsWith("denied"))
++      assertThat(access.path("denials").findValuesAsText("userId")).contains("303");
++  }
++
++  JsonNode access() {
++    try {
++      return PipelineWorld.JSON.readTree(Files.readAllBytes(w.root.resolve("allowed-users.json")));
++    } catch (Exception e) {
++      throw new AssertionError(e);
++    }
++  }
++
++  @When(
++      "the application process is stopped without releasing any held upload and a fresh application starts using the same work directory and access store")
++  public void crash() throws Exception {
++    occupyingHeld();
++    byte[] queued = Files.readAllBytes(w.dir.resolve("job.json"));
++    byte[] access = Files.readAllBytes(w.root.resolve("allowed-users.json"));
++    c().killChild();
++    assertThat(Files.readAllBytes(w.dir.resolve("job.json"))).containsExactly(queued);
++    assertThat(Files.readAllBytes(w.root.resolve("allowed-users.json"))).containsExactly(access);
++    c().childMode = false;
++    c().holdEveryUpload = false;
++    c().uploads.values().forEach(u -> u.release.countDown());
++    for (var upload : c().uploads.values())
++      DeliveryConcurrencySupport.awaitLatch(upload.finished, "dead-process response released");
++    c().uploads.clear();
++    w.events.clear();
++    w.telegram.resetRequests();
++    c().appliedEdits.clear();
++    w.retention.restarting = true;
++    w.start();
++  }
++
++  @Then("no automatic upload or media process occurs in the new application")
++  public void noReplay() {
++    c().remainsAbsent(() -> {
++      noneNow("sendAudio", "sendDocument");
++      assertThat(w.retention.commands).isEmpty();
++    });
++  }
++
++  @Then("no extra sendMessage is received during recovery")
++  public void noRecoveryMessage() {
++    none("sendMessage");
++  }
++
++  @Then("the new application sends exactly one successful sendAudio for chat {long}")
++  public void freshTap(long chat) {
++    successful("sendAudio", chat);
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/DeliveryConcurrencySupport.java b/src/it/java/com/video2podcast/functional/DeliveryConcurrencySupport.java
+new file mode 100644
+index 0000000..9e4d562
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/DeliveryConcurrencySupport.java
+@@ -0,0 +1,388 @@
++package com.video2podcast.functional;
++
++import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.awaitility.Awaitility.await;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.node.ObjectNode;
++import com.github.tomakehurst.wiremock.http.Request;
++import com.github.tomakehurst.wiremock.http.ResponseDefinition;
++import com.video2podcast.media.ProcessResult;
++import java.nio.file.*;
++import java.time.Duration;
++import java.util.*;
++import java.util.concurrent.*;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.telegram.telegrambots.meta.api.objects.Update;
++
++/** TD16 controls only external HTTP/process boundaries and application lifecycle. */
++final class DeliveryConcurrencySupport implements AutoCloseable {
++  static final String SECOND = "22222222-2222-4222-8222-222222222222";
++  static final String THIRD = "33333333-3333-4333-8333-333333333333";
++  static final String FOURTH = "44444444-4444-4444-8444-444444444444";
++  final TranscriptWorld w;
++  final Map<String, Upload> uploads = new ConcurrentHashMap<>();
++  final List<TranscriptWorld.Call> appliedEdits = new CopyOnWriteArrayList<>();
++  final Set<Long> occupyingChats = new LinkedHashSet<>();
++  final AtomicInteger nextMessage = new AtomicInteger(900);
++  final CountDownLatch editArrived = new CountDownLatch(1);
++  final CountDownLatch releaseEdit = new CountDownLatch(1);
++  final List<Update> submittedUpdates = new CopyOnWriteArrayList<>();
++  volatile boolean holdEveryUpload, holdNextEdit;
++  boolean childMode;
++  int heldEditMessage = 701;
++  volatile long heldEditIndex;
++  volatile int rejectNextEditMessage = -1;
++  Process child;
++  int childUpdate;
++  long videoUser = 202;
++  String accessDecision;
++  Future<?> scheduled;
++
++  DeliveryConcurrencySupport(TranscriptWorld w) {
++    this.w = w;
++  }
++
++  ProcessResult run(List<String> args, Duration timeout) {
++    if (args.getFirst().equals("ffprobe")
++        || (args.getFirst().equals("ffmpeg") && args.getLast().endsWith("out.m4a"))) {
++      w.retention.commands.add(List.copyOf(args));
++      return w.audio.run(args, timeout);
++    }
++    return w.retention.run(args, timeout);
++  }
++
++  void seedAccess() {
++    Path path = w.root.resolve("allowed-users.json");
++    if (Files.exists(path)) return;
++    try {
++      var users =
++          w.allowed.stream()
++              .map(id ->
++                  Map.of("id", id, "addedAt", w.clock.instant().toString(), "addedBy", w.admin))
++              .toList();
++      Files.writeString(
++          path,
++          PipelineWorld.stringify(
++              Map.of("users", users, "pending", List.of(), "denials", List.of())));
++    } catch (Exception e) {
++      throw new IllegalStateException(e);
++    }
++  }
++
++  boolean started() {
++    return w.context != null || child != null;
++  }
++
++  void allow(long id) {
++    if (started()) update(Updates.privateMessage(w.admin, "/allow " + id));
++  }
++
++  void tap(Update update) {
++    update(update);
++  }
++
++  void update(Update update) {
++    w.start();
++    submittedUpdates.add(update);
++    if (childMode) {
++      try {
++        Path file = w.root.resolve("update-" + (++childUpdate) + ".json");
++        Path temp = w.root.resolve("update-writing.json");
++        Files.writeString(temp, PipelineWorld.JSON.writeValueAsString(update));
++        Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE);
++        PipelineWorld.until(() -> assertThat(w.root.resolve("done-" + childUpdate)).exists());
++      } catch (Exception e) {
++        throw new IllegalStateException(e);
++      }
++    } else {
++      // This is the library's normal list entry point: it enqueues each update on its one consumer.
++      // A following marker observes completion on that same stream, never a concurrent direct
++      // handler.
++      w.bot().consume(List.of(update));
++      long marker = 8_000_000L + submittedUpdates.size();
++      w.bot().consume(List.of(Updates.privateMessage(marker, "/whoami")));
++    }
++    long marker = 8_000_000L + submittedUpdates.size();
++    PipelineWorld.until(() ->
++        assertThat(w.calls("sendMessage"))
++            .anySatisfy(c -> assertThat(c.json().path("chat_id").asLong()).isEqualTo(marker)));
++    w.events.removeIf(
++        c -> !c.request().isMultipart() && c.json().path("chat_id").asLong() == marker);
++  }
++
++  void cloneJob(String id, long owner, int message) throws Exception {
++    ObjectNode job = w.job();
++    job.put("jobId", id)
++        .put("ownerUserId", owner)
++        .put("chatId", owner)
++        .put("summaryMessageId", message);
++    Path dir = Files.createDirectories(w.root.resolve("work").resolve(id));
++    Files.writeString(dir.resolve("job.json"), PipelineWorld.stringify(job));
++    for (String name : List.of("source.m4a", "transcript.txt"))
++      Files.copy(w.dir.resolve(name), dir.resolve(name), StandardCopyOption.REPLACE_EXISTING);
++    w.allowed.add(owner);
++    allow(owner);
++  }
++
++  void occupy() throws Exception {
++    cloneJob(SECOND, 505, 705);
++    cloneJob(THIRD, 606, 706);
++    holdEveryUpload = true;
++    occupyingChats.addAll(List.of(505L, 606L));
++    w.audio.queued = true;
++    w.tap("audio:" + SECOND, 505, 705, 505, "private");
++    assertHeld("audio", 505);
++    w.tap("transcript:" + THIRD, 606, 706, 606, "private");
++    assertHeld("document", 606);
++    // All subsequently started deliveries run normally; only these two responses stay held.
++    holdEveryUpload = false;
++    w.events.clear();
++    w.telegram.resetRequests();
++    w.before.clear();
++    w.before.putAll(w.snapshot());
++  }
++
++  List<TranscriptWorld.Call> callsFor(String method, long chat) {
++    return w.calls(method).stream().filter(c -> chat(c.request()) == chat).toList();
++  }
++
++  static long chat(Request request) {
++    return request.isMultipart()
++        ? Long.parseLong(request.getPart("chat_id").getBody().asString())
++        : PipelineWorld.json(request.getBodyAsString()).path("chat_id").asLong();
++  }
++
++  static String method(String kind) {
++    return kind.equals("audio") ? "sendaudio" : "senddocument";
++  }
++
++  static String key(String kind, long chat) {
++    return method(kind) + ":" + chat;
++  }
++
++  Upload upload(String kind, long chat) {
++    PipelineWorld.until(() -> assertThat(uploads).containsKey(key(kind, chat)));
++    return uploads.get(key(kind, chat));
++  }
++
++  void assertHeld(String kind, long chat) {
++    Upload upload = upload(kind, chat);
++    assertThat(upload.release.getCount()).as("upload %s/%s still held", kind, chat).isEqualTo(1);
++    assertThat(upload.finished.getCount()).isEqualTo(1);
++  }
++
++  void assertAnyHeld() {
++    assertThat(uploads.values()).anySatisfy(u -> assertThat(u.release.getCount()).isEqualTo(1));
++  }
++
++  void resolve(String kind, long chat, boolean success) {
++    Upload upload = upload(kind, chat);
++    upload.success = success;
++    upload.release.countDown();
++    awaitLatch(upload.finished, "upload response released");
++    if (chat == 101) {
++      String file = kind.equals("audio") ? "AUDIO" : "TRANSCRIPT";
++      state(TranscriptWorld.JOB, file, success ? "SENT" : "AVAILABLE");
++    }
++  }
++
++  void releaseHeldUploads() {
++    List<Upload> held = uploads.values().stream().filter(u -> u.release.getCount() == 1).toList();
++    assertThat(held).isNotEmpty();
++    held.forEach(u -> u.release.countDown());
++    held.forEach(u -> awaitLatch(u.finished, "held response finished"));
++    if (!w.calls("answerCallbackQuery").isEmpty()) {
++      PipelineWorld.until(() -> {
++        try {
++          assertThat(w.job().path("files").findValuesAsText("state")).doesNotContain("SENDING");
++        } catch (Exception e) {
++          throw new AssertionError(e);
++        }
++      });
++    }
++  }
++
++  void state(String id, String kind, String expected) {
++    PipelineWorld.until(() -> {
++      try {
++        JsonNode file =
++            PipelineWorld.JSON
++                .readTree(
++                    Files.readAllBytes(w.root.resolve("work").resolve(id).resolve("job.json")))
++                .path("files")
++                .path(kind);
++        assertThat(file.path("state").asText()).isEqualTo(expected);
++        boolean sent = expected.equals("SENT");
++        assertThat(file.path("sentAt").isNull() || file.path("sentAt").isMissingNode())
++            .isEqualTo(!sent);
++      } catch (Exception e) {
++        throw new AssertionError(e);
++      }
++    });
++  }
++
++  void labels(String audio, String transcript) {
++    PipelineWorld.until(() -> {
++      var edits =
++          appliedEdits.stream().filter(c -> c.json().path("message_id").asInt() == 701).toList();
++      assertThat(edits).isNotEmpty();
++      w.labels(edits.getLast(), audio, transcript);
++    });
++  }
++
++  boolean editHeld() {
++    return editArrived.getCount() == 0 && releaseEdit.getCount() == 1;
++  }
++
++  void tickDuringEdit() throws Exception {
++    w.before.clear();
++    w.before.putAll(w.snapshot());
++    scheduled =
++        w.updates.submit(() -> {
++          try {
++            w.retention.schedule.pass();
++          } catch (Exception e) {
++            throw new IllegalStateException(e);
++          }
++        });
++    PipelineWorld.until(() -> assertThat(w.dir).doesNotExist());
++  }
++
++  ResponseDefinition response(Request request, String method) {
++    if (method.equals("sendaudio") || method.equals("senddocument")) {
++      long chat = chat(request);
++      Upload upload = new Upload(method, chat);
++      Upload previous = uploads.putIfAbsent(method + ":" + chat, upload);
++      assertThat(previous).as("exactly one upload per kind/chat in TD16").isNull();
++      if (!holdEveryUpload && !w.hold) upload.release.countDown();
++      w.uploadReceived.countDown();
++      w.uploads.incrementAndGet();
++      awaitLatch(upload.release, "upload hold released");
++      if (upload.success) w.uploadSuccess = w.clock.instant();
++      upload.finished.countDown();
++      return upload.success ? ok(FunctionalTest.MESSAGE_OK) : rejected();
++    }
++    if (method.equals("editmessagereplymarkup")) {
++      int id = PipelineWorld.json(request.getBodyAsString()).path("message_id").asInt();
++      if (id == rejectNextEditMessage) {
++        rejectNextEditMessage = -1;
++        return rejected();
++      }
++      if (id == w.retention.rejectMessage) return rejected();
++      if (holdNextEdit && id == heldEditMessage) {
++        holdNextEdit = false;
++        heldEditIndex =
++            w.calls("editMessageReplyMarkup").stream()
++                .filter(edit -> edit.json().path("message_id").asInt() == id)
++                .count();
++        editArrived.countDown();
++        awaitLatch(releaseEdit, "keyboard hold released");
++      }
++      appliedEdits.add(new TranscriptWorld.Call(method, request, null));
++    }
++    if (method.equals("answercallbackquery")) return ok("{\"ok\":true,\"result\":true}");
++    if (method.equals("sendmessage")) {
++      long chat = chat(request);
++      // Real access requests need the message id of their actual owner notification.
++      int id = chat == w.admin ? 803 : nextMessage.incrementAndGet();
++      return ok(
++          "{\"ok\":true,\"result\":{\"message_id\":"
++              + id
++              + ",\"date\":1700000000,\"chat\":{\"id\":"
++              + chat
++              + ",\"type\":\"private\"}}}");
++    }
++    return ok(FunctionalTest.MESSAGE_OK);
++  }
++
++  static ResponseDefinition ok(String body) {
++    return aResponse().withHeader("Content-Type", "application/json").withBody(body).build();
++  }
++
++  static ResponseDefinition rejected() {
++    return aResponse()
++        .withStatus(400)
++        .withHeader("Content-Type", "application/json")
++        .withBody("{\"ok\":false,\"error_code\":400,\"description\":\"fixture rejection\"}")
++        .build();
++  }
++
++  static void awaitLatch(CountDownLatch latch, String description) {
++    try {
++      assertThat(latch.await(45, TimeUnit.SECONDS)).as(description).isTrue();
++    } catch (InterruptedException e) {
++      Thread.currentThread().interrupt();
++      throw new IllegalStateException(e);
++    }
++  }
++
++  void remainsAbsent(Runnable assertion) {
++    await()
++        .during(Duration.ofMillis(250))
++        .atMost(Duration.ofSeconds(2))
++        .untilAsserted(assertion::run);
++  }
++
++  void startChild() {
++    if (child != null) return;
++    try {
++      Path ready = w.root.resolve("child-ready");
++      Files.deleteIfExists(ready);
++      child =
++          new ProcessBuilder(
++                  Path.of(System.getProperty("java.home"), "bin", "java").toString(),
++                  "-cp",
++                  System.getProperty("java.class.path"),
++                  DeliveryCrashApplication.class.getName(),
++                  w.root.toAbsolutePath().toString(),
++                  w.telegram.baseUrl(),
++                  w.whisper.baseUrl(),
++                  w.ollama.baseUrl(),
++                  w.clock.instant().toString())
++              .redirectErrorStream(true)
++              .redirectOutput(w.root.resolve("child.log").toFile())
++              .start();
++      PipelineWorld.until(() -> {
++        assertThat(child.isAlive()).as("child alive; see %s", w.root.resolve("child.log")).isTrue();
++        assertThat(ready).exists();
++      });
++      for (long id : w.allowed) update(Updates.privateMessage(w.admin, "/allow " + id));
++      w.events.clear();
++      w.telegram.resetRequests();
++    } catch (Exception e) {
++      throw new IllegalStateException(e);
++    }
++  }
++
++  void killChild() {
++    assertThat(child).isNotNull();
++    child.destroyForcibly();
++    try {
++      assertThat(child.waitFor(10, TimeUnit.SECONDS)).isTrue();
++    } catch (InterruptedException e) {
++      Thread.currentThread().interrupt();
++      throw new IllegalStateException(e);
++    }
++    child = null;
++  }
++
++  public void close() {
++    if (child != null) killChild();
++    releaseEdit.countDown();
++    uploads.values().forEach(u -> u.release.countDown());
++  }
++
++  static final class Upload {
++    final String method;
++    final long chat;
++    final CountDownLatch release = new CountDownLatch(1), finished = new CountDownLatch(1);
++    volatile boolean success = true;
++
++    Upload(String method, long chat) {
++      this.method = method;
++      this.chat = chat;
++    }
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/DeliveryCrashApplication.java b/src/it/java/com/video2podcast/functional/DeliveryCrashApplication.java
+new file mode 100644
+index 0000000..5b01fd8
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/DeliveryCrashApplication.java
+@@ -0,0 +1,65 @@
++package com.video2podcast.functional;
++
++import com.video2podcast.Video2PodcastApplication;
++import com.video2podcast.bot.TelegramBot;
++import java.nio.file.*;
++import java.time.*;
++import java.util.*;
++import org.springframework.boot.builder.SpringApplicationBuilder;
++import org.springframework.boot.test.context.TestConfiguration;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Primary;
++import org.telegram.telegrambots.meta.api.objects.Update;
++
++/** Disposable real application for the queued-delivery crash scenario; killed without shutdown. */
++public final class DeliveryCrashApplication {
++  private DeliveryCrashApplication() {}
++
++  public static void main(String[] args) throws Exception {
++    Path root = Path.of(args[0]);
++    var settings =
++        new LinkedHashMap<>(FunctionalTest.applicationSettings(root, args[1], args[2], args[3]));
++    settings.put("app.telegram.admin-user-id", "999");
++    settings.put("spring.main.banner-mode", "off");
++    settings.put("logging.level.root", "WARN");
++    try (var context =
++            new SpringApplicationBuilder(Video2PodcastApplication.class, Fixtures.class)
++                .initializers(c ->
++                    c.getBeanFactory()
++                        .registerSingleton(
++                            "crashClock", Clock.fixed(Instant.parse(args[4]), ZoneOffset.UTC)))
++                .run(
++                    settings.entrySet().stream()
++                        .map(e -> "--" + e.getKey() + "=" + e.getValue())
++                        .toArray(String[]::new));
++        var watch = FileSystems.getDefault().newWatchService()) {
++      root.register(watch, StandardWatchEventKinds.ENTRY_CREATE);
++      Files.writeString(root.resolve("child-ready"), "ready");
++      int next = 1;
++      while (true) {
++        Path file = root.resolve("update-" + next + ".json");
++        if (!Files.exists(file)) {
++          WatchKey key = watch.take();
++          key.reset();
++          continue;
++        }
++        var update = PipelineWorld.JSON.readValue(Files.readAllBytes(file), Update.class);
++        context
++            .getBean(TelegramBot.class)
++            .consume(List.of(update, Updates.privateMessage(8_000_000L + next, "/whoami")));
++        Files.writeString(root.resolve("done-" + next), "submitted");
++        next++;
++      }
++    }
++  }
++
++  @TestConfiguration(proxyBeanMethods = false)
++  static class Fixtures {
++    @Bean
++    @Primary
++    Clock deliveryCrashClock(
++        @org.springframework.beans.factory.annotation.Qualifier("crashClock") Clock clock) {
++      return clock;
++    }
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java b/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java
+index bb7af53..4a8dd98 100644
+--- a/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java
++++ b/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java
+@@ -49,6 +49,11 @@ public class PipelineSetupSteps {
+ 
+   @Given("the Whisper and Ollama mocks return successful answers")
+   public void success() {
++    if (transcript != null && transcript.concurrency != null) {
++      assertThat(transcript.audio).as("TD16 audio/process fixture is initialized").isNotNull();
++      transcript.audio.releaseWhisper.countDown();
++      return;
++    }
+     w.defaultWhisper =
+         Answer.json(PipelineWorld.stringify(Map.of("text", w.transcript, "language", "english")));
+     w.defaultOllama = null;
+diff --git a/src/it/java/com/video2podcast/functional/RetentionAssertionSteps.java b/src/it/java/com/video2podcast/functional/RetentionAssertionSteps.java
+index cbb476c..a9ceab6 100644
+--- a/src/it/java/com/video2podcast/functional/RetentionAssertionSteps.java
++++ b/src/it/java/com/video2podcast/functional/RetentionAssertionSteps.java
+@@ -97,25 +97,27 @@ public class RetentionAssertionSteps {
+ 
+   @Then("the Telegram mock receives one successful {word} targeting stored chat {long}")
+   public void successful(String method, long chat) {
+-    assertThat(w.calls(method))
+-        .singleElement()
+-        .satisfies(c -> {
+-          assertThat(c.request().isMultipart()).isTrue();
+-          assertThat(c.request().getPart("chat_id").getBody().asString())
+-              .isEqualTo(Long.toString(chat));
+-          String field = method.equals("sendAudio") ? "audio" : "document";
+-          String reference = c.request().getPart(field).getBody().asString();
+-          assertThat(reference).startsWith("attach://");
+-          assertThat(c.request().getPart(reference.substring(9)).getBody().asBytes())
+-              .containsExactly(
+-                  r().restartBefore.get(field.equals("audio") ? "source.m4a" : "transcript.txt"));
+-        });
+-    assertThat(
+-            w.telegram.getAllServeEvents().stream()
+-                .filter(
+-                    e -> e.getRequest().getUrl().endsWith("/" + method.toLowerCase(Locale.ROOT))))
+-        .singleElement()
+-        .satisfies(e -> assertThat(e.getResponse().getStatus()).isEqualTo(200));
++    PipelineWorld.until(() -> {
++      assertThat(w.calls(method))
++          .singleElement()
++          .satisfies(c -> {
++            assertThat(c.request().isMultipart()).isTrue();
++            assertThat(c.request().getPart("chat_id").getBody().asString())
++                .isEqualTo(Long.toString(chat));
++            String field = method.equals("sendAudio") ? "audio" : "document";
++            String reference = c.request().getPart(field).getBody().asString();
++            assertThat(reference).startsWith("attach://");
++            assertThat(c.request().getPart(reference.substring(9)).getBody().asBytes())
++                .containsExactly(
++                    r().restartBefore.get(field.equals("audio") ? "source.m4a" : "transcript.txt"));
++          });
++      assertThat(
++              w.telegram.getAllServeEvents().stream()
++                  .filter(
++                      e -> e.getRequest().getUrl().endsWith("/" + method.toLowerCase(Locale.ROOT))))
++          .singleElement()
++          .satisfies(e -> assertThat(e.getResponse().getStatus()).isEqualTo(200));
++    });
+   }
+ 
+   @Then("the summary keyboard offers {string} and {string} after any recovery edit")
+diff --git a/src/it/java/com/video2podcast/functional/RetentionSetupSteps.java b/src/it/java/com/video2podcast/functional/RetentionSetupSteps.java
+index 5b17dde..3334ca4 100644
+--- a/src/it/java/com/video2podcast/functional/RetentionSetupSteps.java
++++ b/src/it/java/com/video2podcast/functional/RetentionSetupSteps.java
+@@ -68,6 +68,10 @@ public class RetentionSetupSteps {
+ 
+   @When("the next scheduled minute elapses without any Telegram update")
+   public void tick() throws Exception {
++    if (w.concurrency != null && w.concurrency.editHeld()) {
++      w.concurrency.tickDuringEdit();
++      return;
++    }
+     support().tick();
+   }
+ 
+@@ -89,7 +93,12 @@ public class RetentionSetupSteps {
+       pipeline.deferred.restart();
+       return;
+     }
+-    support().restart();
++    if (w.context == null) {
++      support().restartBefore = w.snapshot();
++      support().restartCommandCount = support().commands.size();
++      support().restarting = true;
++      w.start();
++    } else support().restart();
+   }
+ 
+   @When("the application restarts twice using the same work directory and access store")
+diff --git a/src/it/java/com/video2podcast/functional/RetentionSupport.java b/src/it/java/com/video2podcast/functional/RetentionSupport.java
+index 70fb6c3..aaa1407 100644
+--- a/src/it/java/com/video2podcast/functional/RetentionSupport.java
++++ b/src/it/java/com/video2podcast/functional/RetentionSupport.java
+@@ -58,6 +58,7 @@ final class RetentionSupport {
+     restartCommandCount = commands.size();
+     accessBefore = Files.readAllBytes(w.root.resolve("allowed-users.json"));
+     if (w.sentinel != null) sentinelBefore = Files.readAllBytes(w.sentinel);
++    schedule.shutdown();
+     w.context.close();
+     w.context = null;
+     restarting = true;
+diff --git a/src/it/java/com/video2podcast/functional/TranscriptSetupSteps.java b/src/it/java/com/video2podcast/functional/TranscriptSetupSteps.java
+index e8992d2..ba7445c 100644
+--- a/src/it/java/com/video2podcast/functional/TranscriptSetupSteps.java
++++ b/src/it/java/com/video2podcast/functional/TranscriptSetupSteps.java
+@@ -70,9 +70,10 @@ public class TranscriptSetupSteps {
+ 
+   @Given("the Telegram mock has received the document upload and holds its response")
+   public void held() {
+-    assertThat(w.uploadReceived.getCount()).isZero();
++    if (w.concurrency != null) w.concurrency.assertHeld("document", 101);
++    PipelineWorld.until(() -> assertThat(w.uploadReceived.getCount()).isZero());
+     assertThat(w.releaseUpload.getCount()).isEqualTo(1);
+-    assertThat(w.pending.getFirst().isDone()).isFalse();
++    // The upload is held at HTTP; the update-handler future now finishes independently.
+   }
+ 
+   @When("the Telegram mock releases the successful upload response")
+@@ -90,6 +91,7 @@ public class TranscriptSetupSteps {
+   public void other(long id) {
+     w.allowed.add(id);
+     assertThat(id).isNotEqualTo(w.admin);
++    if (w.concurrency != null) w.concurrency.allow(id);
+   }
+ 
+   @Given("Telegram user {long} is allowed and is the bot administrator")
+@@ -100,9 +102,11 @@ public class TranscriptSetupSteps {
+ 
+   @Given("user {long} has been removed from the allowlist and is not the bot administrator")
+   public void revoked(long id) {
+-    assertThat(w.context).isNull();
++    if (w.concurrency == null) assertThat(w.context).isNull();
+     assertThat(id).isNotEqualTo(w.admin);
+     w.allowed.remove(id);
++    if (w.concurrency != null && w.concurrency.started())
++      w.concurrency.update(Updates.privateMessage(w.admin, "/deny " + id));
+   }
+ 
+   @Given("the TRANSCRIPT expiresAt in job.json is {string}")
+diff --git a/src/it/java/com/video2podcast/functional/TranscriptWorld.java b/src/it/java/com/video2podcast/functional/TranscriptWorld.java
+index f545381..136129f 100644
+--- a/src/it/java/com/video2podcast/functional/TranscriptWorld.java
++++ b/src/it/java/com/video2podcast/functional/TranscriptWorld.java
+@@ -52,6 +52,7 @@ public class TranscriptWorld implements AutoCloseable {
+   Path root, dir, sentinel;
+   AudioSupport audio;
+   RetentionSupport retention;
++  DeliveryConcurrencySupport concurrency;
+   boolean active, hold, drop, rejectAnswer, persistedStartup;
+   int rejectUpload, rejectEdit, tapStart;
+   long user = 101, admin = 999;
+@@ -109,7 +110,22 @@ public class TranscriptWorld implements AutoCloseable {
+     retention = new RetentionSupport(this);
+   }
+ 
++  @Before(value = "@TD16", order = 10)
++  public void beginConcurrency(io.cucumber.java.Scenario scenario) throws Exception {
++    beginRetention();
++    concurrency = new DeliveryConcurrencySupport(this);
++    concurrency.childMode =
++        scenario
++            .getName()
++            .equals("Startup discards queued delivery intent and permits a fresh tap");
++  }
++
+   void start() {
++    if (concurrency != null) concurrency.seedAccess();
++    if (concurrency != null && concurrency.childMode) {
++      concurrency.startChild();
++      return;
++    }
+     assertThat(active)
+         .as("retained-job scenario is active before starting its application")
+         .isTrue();
+@@ -142,14 +158,16 @@ public class TranscriptWorld implements AutoCloseable {
+               if (retention != null)
+                 c.getBeanFactory().registerSingleton("retentionSchedule", retention.schedule);
+               ProcessRunner runner =
+-                  retention != null
+-                      ? retention::run
+-                      : audio == null
+-                          ? (command, timeout) -> {
+-                            throw new AssertionError(
+-                                "Transcript tap invoked a media process: " + command);
+-                          }
+-                          : audio::run;
++                  concurrency != null
++                      ? concurrency::run
++                      : retention != null
++                          ? retention::run
++                          : audio == null
++                              ? (command, timeout) -> {
++                                throw new AssertionError(
++                                    "Transcript tap invoked a media process: " + command);
++                              }
++                              : audio::run;
+               c.getBeanFactory().registerSingleton("retainedFixtureProcesses", runner);
+               c.getBeanFactory()
+                   .registerSingleton(
+@@ -248,6 +266,10 @@ public class TranscriptWorld implements AutoCloseable {
+     Update update = PipelineWorld.JSON.treeToValue(node, Update.class);
+     if (retention != null)
+       retention.uploadMethod = data.startsWith("audio:") ? "sendaudio" : "senddocument";
++    if (concurrency != null) {
++      concurrency.tap(update);
++      return;
++    }
+     boolean awaitFirstUpload = hold && releaseUpload.getCount() != 0 && pending.isEmpty();
+     Future<?> task = updates.submit(() -> bot().consume(update));
+     pending.add(task);
+@@ -257,13 +279,43 @@ public class TranscriptWorld implements AutoCloseable {
+           .isTrue();
+     } else task.get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+     if (audio != null) audio.afterTap(data);
++    if (!hold
++        && data.startsWith("transcript:")
++        && tapCalls().stream()
++            .anyMatch(c ->
++                c.method().equals("answercallbackquery")
++                    && c.json().path("text").asText().equals("Sending transcript…")))
++      awaitTranscript();
+   }
+ 
+   void finishUpload() throws Exception {
++    if (concurrency != null) {
++      concurrency.releaseHeldUploads();
++      return;
++    }
+     releaseUpload.countDown();
+     for (Future<?> task : pending) task.get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+     if (retention != null) retention.awaitUpload();
+     else if (audio != null) audio.awaitDelivery();
++    else awaitTranscript();
++  }
++
++  void awaitTranscript() {
++    PipelineWorld.until(() -> {
++      try {
++        String state = file("TRANSCRIPT").path("state").asText();
++        assertThat(state).isIn("SENT", "AVAILABLE");
++        if (state.equals("AVAILABLE"))
++          assertThat(calls("sendMessage"))
++              .anySatisfy(c ->
++                  assertThat(c.json().path("text").asText())
++                      .isEqualTo("Could not send the transcript. Tap the button to try again."));
++        else if (job().hasNonNull("summaryMessageId"))
++          assertThat(calls("editMessageReplyMarkup")).hasSizeGreaterThanOrEqualTo(2);
++      } catch (Exception e) {
++        throw new AssertionError(e);
++      }
++    });
+   }
+ 
+   List<Call> calls(String method) {
+@@ -342,9 +394,10 @@ public class TranscriptWorld implements AutoCloseable {
+     assertThat(r.getPart("caption")).isNull();
+   }
+ 
+-  @After(value = "@T12 or @T13 or @T14", order = 100)
++  @After(value = "@T12 or @T13 or @T14 or @TD16", order = 100)
+   public void close() {
+     active = false;
++    if (concurrency != null) concurrency.close();
+     releaseUpload.countDown();
+     if (retention != null) retention.releaseDownload.countDown();
+     if (audio != null) audio.releaseWhisper.countDown();
+@@ -356,6 +409,8 @@ public class TranscriptWorld implements AutoCloseable {
+       updates.shutdownNow();
+     }
+     if (context != null) {
++      // The test scheduler waits on a fixture permit, which must not delay Spring shutdown.
++      if (retention != null) retention.schedule.shutdown();
+       context.close();
+       context = null;
+     }
+@@ -428,6 +483,7 @@ public class TranscriptWorld implements AutoCloseable {
+         persisted = null;
+       }
+       events.add(new Call(method, request, persisted));
++      if (concurrency != null) return concurrency.response(request, method);
+       if (method.equals(
+           retention != null
+               ? retention.uploadMethod

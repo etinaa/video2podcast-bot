@@ -291,16 +291,21 @@ Feature: Prepare retained audio on demand and deliver it once
       | EXPIRED   | Transcript expired  |
 
   @R7
-  Scenario: Transcript can be delivered while audio waits behind an earlier job
+  Scenario: Transcript can be delivered during a held audio upload while a video is running
     Given another allowed user's earlier video link is waiting for a held Whisper HTTP response
+    And the Telegram mock holds the audio upload response
     And the user has tapped "audio:11111111-1111-4111-8111-111111111111" on private message 701 in chat 101
+    And the Telegram mock has received the audio upload and holds its response
     And job.json records AUDIO state "SENDING" and null sentAt
     When the user taps "transcript:11111111-1111-4111-8111-111111111111" on private message 701 in chat 101
     Then the Telegram mock receives one successful sendDocument while the Whisper response remains held
     And job.json records TRANSCRIPT state "SENT" and nonnull sentAt
-    When the Whisper mock releases the successful response and the earlier job publishes its summary
+    And the final summary keyboard shows "Preparing audio…" and "Transcript sent"
+    And job.json records AUDIO state "SENDING" and null sentAt
+    When the Telegram mock releases the successful upload response
     Then the Telegram mock receives one successful sendAudio for chat 101
-    And the final summary keyboard shows "Audio sent" and "Transcript sent"
+    When the Whisper mock releases the successful response and the earlier job publishes its summary
+    Then the final summary keyboard shows "Audio sent" and "Transcript sent"
     And the source file, transcript.txt and job.json remain on disk
 
   @R7

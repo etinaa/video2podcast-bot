@@ -423,7 +423,7 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: TD7
   - Files: `media/YtDlpClient.java`, new `media/LogMask.java`, `media/FfmpegRunner.java` (the shared log helper, two lines), unit tests (`LogMaskTest`, `YtDlpClientTest`, `FfmpegRunnerTest`)
 
-- [~] **TD16 [debt]: Delivery off the update thread, buttons from the current state, audio not behind whole jobs** (M)
+- [x] **TD16 [debt]: Delivery off the update thread, buttons from the current state, audio not behind whole jobs** (M)
   - Why: review 2026-11-26, findings 4, 5, 7. The transcript upload runs on the single update thread, so all users wait. Button edits use a stale job snapshot, so parallel audio and transcript deliveries can leave "Preparing audio…" or "Sending transcript…" for good. The audio send waits in the job queue behind whole videos, and a restart in that window loses it silently.
   - Type: product task (owner, 2026-11-28): the full team.
   - Acceptance:

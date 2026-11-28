@@ -1,0 +1,1338 @@
+diff --git a/src/main/java/com/video2podcast/bot/DeliveryCallbackHandler.java b/src/main/java/com/video2podcast/bot/DeliveryCallbackHandler.java
+index 62cd892..dd75155 100644
+--- a/src/main/java/com/video2podcast/bot/DeliveryCallbackHandler.java
++++ b/src/main/java/com/video2podcast/bot/DeliveryCallbackHandler.java
+@@ -1,11 +1,10 @@
+ package com.video2podcast.bot;
+ 
++import com.video2podcast.job.ButtonRefresher;
++import com.video2podcast.job.DeliveryExecutor;
+ import com.video2podcast.job.DeliveryService;
+ import com.video2podcast.job.DeliveryService.Claim;
+ import com.video2podcast.job.FileKind;
+-import com.video2podcast.job.FileState;
+-import com.video2podcast.job.JobFile;
+-import com.video2podcast.job.JobQueue;
+ import com.video2podcast.job.JobRecord;
+ import com.video2podcast.job.JobStoreException;
+ import com.video2podcast.media.AudioPreparer;
+@@ -41,14 +40,20 @@ public class DeliveryCallbackHandler {
+   private final TelegramGateway gateway;
+   private final DeliveryService delivery;
+   private final AudioPreparer audio;
+-  private final JobQueue queue;
++  private final DeliveryExecutor executor;
++  private final ButtonRefresher buttons;
+ 
+   public DeliveryCallbackHandler(
+-      TelegramGateway gateway, DeliveryService delivery, AudioPreparer audio, JobQueue queue) {
++      TelegramGateway gateway,
++      DeliveryService delivery,
++      AudioPreparer audio,
++      DeliveryExecutor executor,
++      ButtonRefresher buttons) {
+     this.gateway = gateway;
+     this.delivery = delivery;
+     this.audio = audio;
+-    this.queue = queue;
++    this.executor = executor;
++    this.buttons = buttons;
+   }
+ 
+   /**
+@@ -87,18 +92,17 @@ public class DeliveryCallbackHandler {
+   }
+ 
+   private void startAudio(CallbackQuery callback, String jobId, Claim claim) {
+-    JobRecord job = claim.job();
+     answer(callback, PREPARING);
+-    editButtons(job, jobId, FileState.SENDING, transcriptState(job));
++    buttons.refresh(claim.job());
+     try {
+-      queue.submit(() -> deliverAudio(jobId, claim));
++      executor.submit(() -> deliverAudio(jobId, claim));
+     } catch (RejectedExecutionException e) {
+       LOG.error("Could not queue the audio of job {}", jobId, e);
+-      failAudio(job, jobId);
++      failAudio(claim.job(), jobId);
+     }
+   }
+ 
+-  /** Runs in the queue worker. Never throws. */
++  /** Runs on a delivery thread. Never throws. */
+   private void deliverAudio(String jobId, Claim claim) {
+     JobRecord job = claim.job();
+     PreparedAudio prepared = null;
+@@ -129,22 +133,24 @@ public class DeliveryCallbackHandler {
+       LOG.error("The audio of job {} was sent but could not be marked as sent", jobId, e);
+       return;
+     }
+-    editButtons(job, jobId, FileState.SENT, transcriptState(done.orElse(job)));
++    buttons.refresh(done.orElse(job));
+   }
+ 
+   private void failAudio(JobRecord job, String jobId) {
+-    FileState transcript = transcriptState(job);
++    fail(job, jobId, FileKind.AUDIO, AUDIO_SEND_FAILED);
++  }
++
++  private void fail(JobRecord job, String jobId, FileKind kind, String message) {
+     try {
+-      Optional<JobRecord> released = delivery.release(jobId, FileKind.AUDIO);
+-      transcript = transcriptState(released.orElse(job));
++      delivery.release(jobId, kind);
+     } catch (RuntimeException e) {
+-      LOG.error("Could not release the audio of job {}", jobId, e);
++      LOG.error("Could not release the {} of job {}", kind, jobId, e);
+     }
+-    editButtons(job, jobId, FileState.AVAILABLE, transcript);
++    buttons.refresh(job);
+     try {
+-      gateway.sendMessage(job.chatId(), AUDIO_SEND_FAILED, List.of());
++      gateway.sendMessage(job.chatId(), message, List.of());
+     } catch (RuntimeException e) {
+-      LOG.warn("Could not tell the user that the audio of job {} failed", jobId, e);
++      LOG.warn("Could not tell the user that the {} of job {} failed", kind, jobId, e);
+     }
+   }
+ 
+@@ -177,14 +183,24 @@ public class DeliveryCallbackHandler {
+   }
+ 
+   private void send(CallbackQuery callback, String jobId, Claim claim) {
+-    JobRecord job = claim.job();
+     answer(callback, SENDING);
+-    editButtons(job, jobId, audioState(job), FileState.SENDING);
++    buttons.refresh(claim.job());
++    try {
++      executor.submit(() -> deliverTranscript(jobId, claim));
++    } catch (RejectedExecutionException e) {
++      LOG.error("Could not queue the transcript of job {}", jobId, e);
++      fail(claim.job(), jobId, FileKind.TRANSCRIPT, SEND_FAILED);
++    }
++  }
++
++  /** Runs on a delivery thread. Never throws. */
++  private void deliverTranscript(String jobId, Claim claim) {
++    JobRecord job = claim.job();
+     try {
+       gateway.sendDocument(job.chatId(), claim.file(), FileNames.transcriptName(job.title()), null);
+     } catch (RuntimeException e) {
+       LOG.error("Could not send the transcript of job {}", jobId, e);
+-      fail(job, jobId);
++      fail(job, jobId, FileKind.TRANSCRIPT, SEND_FAILED);
+       return;
+     }
+     Optional<JobRecord> done;
+@@ -194,33 +210,7 @@ public class DeliveryCallbackHandler {
+       LOG.error("The transcript of job {} was sent but could not be marked as sent", jobId, e);
+       return;
+     }
+-    editButtons(job, jobId, audioState(done.orElse(job)), FileState.SENT);
+-  }
+-
+-  private void fail(JobRecord job, String jobId) {
+-    try {
+-      delivery.release(jobId, FileKind.TRANSCRIPT);
+-    } catch (RuntimeException e) {
+-      LOG.error("Could not release the transcript of job {}", jobId, e);
+-    }
+-    editButtons(job, jobId, audioState(job), FileState.AVAILABLE);
+-    try {
+-      gateway.sendMessage(job.chatId(), SEND_FAILED, List.of());
+-    } catch (RuntimeException e) {
+-      LOG.warn("Could not tell the user that the transcript of job {} failed", jobId, e);
+-    }
+-  }
+-
+-  private void editButtons(JobRecord job, String jobId, FileState audio, FileState transcript) {
+-    if (job.summaryMessageId() == null) {
+-      return;
+-    }
+-    try {
+-      gateway.editButtons(
+-          job.chatId(), job.summaryMessageId(), Keyboards.delivery(jobId, audio, transcript));
+-    } catch (RuntimeException e) {
+-      LOG.warn("Could not update the buttons of job {}", jobId, e);
+-    }
++    buttons.refresh(done.orElse(job));
+   }
+ 
+   private void answer(CallbackQuery callback, String text) {
+@@ -231,14 +221,4 @@ public class DeliveryCallbackHandler {
+       LOG.warn("Could not answer callback {}", callbackId, e);
+     }
+   }
+-
+-  private static FileState transcriptState(JobRecord job) {
+-    JobFile transcript = job.files().get(FileKind.TRANSCRIPT);
+-    return transcript == null ? FileState.AVAILABLE : transcript.state();
+-  }
+-
+-  private static FileState audioState(JobRecord job) {
+-    JobFile audio = job.files().get(FileKind.AUDIO);
+-    return audio == null ? FileState.AVAILABLE : audio.state();
+-  }
+ }
+diff --git a/src/main/java/com/video2podcast/bot/SummaryButtonRefresher.java b/src/main/java/com/video2podcast/bot/SummaryButtonRefresher.java
+index 4aa9e82..a96168a 100644
+--- a/src/main/java/com/video2podcast/bot/SummaryButtonRefresher.java
++++ b/src/main/java/com/video2podcast/bot/SummaryButtonRefresher.java
+@@ -5,36 +5,70 @@ import com.video2podcast.job.FileKind;
+ import com.video2podcast.job.FileState;
+ import com.video2podcast.job.JobFile;
+ import com.video2podcast.job.JobRecord;
++import com.video2podcast.job.JobStore;
++import java.util.Optional;
++import java.util.concurrent.locks.ReentrantLock;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-/** Shows the stored file states on the buttons of a job's summary message. */
++/**
++ * Shows the stored file states on the buttons of a job's summary message. Every edit is built from
++ * the record loaded under the job's lock, and the lock is held until Telegram answers, so edits of
++ * one job reach Telegram in the order of their loads and the last one matches the last stored
++ * state.
++ */
+ public class SummaryButtonRefresher implements ButtonRefresher {
+ 
+   private static final Logger LOG = LoggerFactory.getLogger(SummaryButtonRefresher.class);
++  private static final int STRIPES = 64;
+ 
+   private final TelegramGateway gateway;
++  private final JobStore store;
++  private final ReentrantLock[] locks = new ReentrantLock[STRIPES];
+ 
+-  public SummaryButtonRefresher(TelegramGateway gateway) {
++  public SummaryButtonRefresher(TelegramGateway gateway, JobStore store) {
+     this.gateway = gateway;
++    this.store = store;
++    for (int i = 0; i < STRIPES; i++) {
++      locks[i] = new ReentrantLock();
++    }
+   }
+ 
+   @Override
+-  public void refresh(JobRecord job) {
+-    if (job.summaryMessageId() == null) {
+-      return;
+-    }
+-    String jobId = job.jobId();
++  public void refresh(JobRecord fallback) {
++    String jobId = fallback.jobId();
++    ReentrantLock lock = locks[Math.floorMod(jobId.hashCode(), STRIPES)];
++    lock.lock();
+     try {
++      JobRecord job = current(fallback);
++      if (job == null || job.summaryMessageId() == null) {
++        return;
++      }
+       gateway.editButtons(
+           job.chatId(),
+           job.summaryMessageId(),
+           Keyboards.delivery(jobId, state(job, FileKind.AUDIO), state(job, FileKind.TRANSCRIPT)));
+     } catch (RuntimeException e) {
+       LOG.warn("Could not update the buttons of job {}", jobId, e);
++    } finally {
++      lock.unlock();
+     }
+   }
+ 
++  /** The stored job; the fallback only when the job is gone and the fallback is all terminal. */
++  private JobRecord current(JobRecord fallback) {
++    Optional<JobRecord> stored = store.load(fallback.jobId());
++    if (stored.isPresent()) {
++      return stored.get();
++    }
++    return allTerminal(fallback) ? fallback : null;
++  }
++
++  private static boolean allTerminal(JobRecord job) {
++    return job.files().values().stream()
++        .allMatch(file -> file.state() == FileState.SENT || file.state() == FileState.EXPIRED);
++  }
++
+   private static FileState state(JobRecord job, FileKind kind) {
+     JobFile file = job.files().get(kind);
+     return file == null ? FileState.AVAILABLE : file.state();
+diff --git a/src/main/java/com/video2podcast/config/JobConfig.java b/src/main/java/com/video2podcast/config/JobConfig.java
+index ec13d9e..b81548b 100644
+--- a/src/main/java/com/video2podcast/config/JobConfig.java
++++ b/src/main/java/com/video2podcast/config/JobConfig.java
+@@ -1,6 +1,7 @@
+ package com.video2podcast.config;
+ 
+ import com.video2podcast.job.ButtonRefresher;
++import com.video2podcast.job.DeliveryExecutor;
+ import com.video2podcast.job.JobQueue;
+ import com.video2podcast.job.JobStore;
+ import com.video2podcast.job.RetentionSweeper;
+@@ -24,6 +25,11 @@ public class JobConfig {
+     return new JobQueue();
+   }
+ 
++  @Bean
++  DeliveryExecutor deliveryExecutor() {
++    return new DeliveryExecutor();
++  }
++
+   /**
+    * Recovers at startup, before the bot gets updates, then sweeps on a schedule. Without Telegram
+    * there is no summary message to update, so the buttons step does nothing.
+diff --git a/src/main/java/com/video2podcast/config/PipelineConfig.java b/src/main/java/com/video2podcast/config/PipelineConfig.java
+index 7e94c7a..ac85fdd 100644
+--- a/src/main/java/com/video2podcast/config/PipelineConfig.java
++++ b/src/main/java/com/video2podcast/config/PipelineConfig.java
+@@ -11,6 +11,7 @@ import com.video2podcast.job.ButtonRefresher;
+ import com.video2podcast.job.DeferredJobRunner;
+ import com.video2podcast.job.DeferredJobs;
+ import com.video2podcast.job.DeferredNotifier;
++import com.video2podcast.job.DeliveryExecutor;
+ import com.video2podcast.job.DeliveryService;
+ import com.video2podcast.job.HealthChecks;
+ import com.video2podcast.job.JobQueue;
+@@ -43,8 +44,8 @@ public class PipelineConfig {
+   }
+ 
+   @Bean
+-  ButtonRefresher summaryButtonRefresher(TelegramGateway gateway) {
+-    return new SummaryButtonRefresher(gateway);
++  ButtonRefresher summaryButtonRefresher(TelegramGateway gateway, JobStore store) {
++    return new SummaryButtonRefresher(gateway, store);
+   }
+ 
+   @Bean
+@@ -103,7 +104,11 @@ public class PipelineConfig {
+ 
+   @Bean
+   DeliveryCallbackHandler deliveryCallbackHandler(
+-      TelegramGateway gateway, DeliveryService delivery, AudioPreparer audio, JobQueue queue) {
+-    return new DeliveryCallbackHandler(gateway, delivery, audio, queue);
++      TelegramGateway gateway,
++      DeliveryService delivery,
++      AudioPreparer audio,
++      DeliveryExecutor executor,
++      ButtonRefresher buttons) {
++    return new DeliveryCallbackHandler(gateway, delivery, audio, executor, buttons);
+   }
+ }
+diff --git a/src/main/java/com/video2podcast/job/ButtonRefresher.java b/src/main/java/com/video2podcast/job/ButtonRefresher.java
+index 2c190af..9e57294 100644
+--- a/src/main/java/com/video2podcast/job/ButtonRefresher.java
++++ b/src/main/java/com/video2podcast/job/ButtonRefresher.java
+@@ -3,5 +3,12 @@ package com.video2podcast.job;
+ /** Best effort: shows the current file states on the summary message buttons. Never throws. */
+ public interface ButtonRefresher {
+ 
+-  void refresh(JobRecord job);
++  /**
++   * Shows the stored file states of {@code fallback.jobId()}. Under a per-job lock that is held
++   * until the edit returns, it loads the job now and builds the keyboard from that record. {@code
++   * fallback} is used only when the job is gone and every file in it is SENT or EXPIRED; if the job
++   * is gone and any file is AVAILABLE or SENDING, or the load fails, nothing is edited. Does
++   * nothing when the record used has no summary message id.
++   */
++  void refresh(JobRecord fallback);
+ }
+diff --git a/src/main/java/com/video2podcast/job/DeliveryExecutor.java b/src/main/java/com/video2podcast/job/DeliveryExecutor.java
+new file mode 100644
+index 0000000..9f79309
+--- /dev/null
++++ b/src/main/java/com/video2podcast/job/DeliveryExecutor.java
+@@ -0,0 +1,93 @@
++package com.video2podcast.job;
++
++import java.time.Duration;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++/**
++ * Runs file deliveries (audio preparation, uploads) on their own small pool, apart from the
++ * Telegram update thread and from {@link JobQueue}. Tasks start in submission order, at most {@code
++ * threads} at once. A task that throws is logged and does not stop the pool.
++ */
++public class DeliveryExecutor implements AutoCloseable {
++
++  /** Deliveries that may run at once, for all users. */
++  public static final int THREADS = 2;
++
++  private static final Logger LOG = LoggerFactory.getLogger(DeliveryExecutor.class);
++  private static final Duration DEFAULT_SHUTDOWN_WAIT = Duration.ofSeconds(30);
++
++  private final ExecutorService pool;
++  private final AtomicInteger open = new AtomicInteger();
++  private final Duration shutdownWait;
++
++  public DeliveryExecutor() {
++    this(THREADS, DEFAULT_SHUTDOWN_WAIT);
++  }
++
++  /**
++   * @throws IllegalArgumentException if {@code threads} is below 1 (from the thread pool)
++   */
++  public DeliveryExecutor(int threads, Duration shutdownWait) {
++    AtomicInteger counter = new AtomicInteger();
++    this.pool =
++        Executors.newFixedThreadPool(
++            threads,
++            task -> {
++              Thread thread = new Thread(task, "delivery-" + counter.incrementAndGet());
++              thread.setDaemon(true);
++              return thread;
++            });
++    this.shutdownWait = shutdownWait;
++  }
++
++  /**
++   * Queues a task without blocking.
++   *
++   * @throws RejectedExecutionException after {@link #close()} began
++   */
++  public void submit(Runnable task) {
++    open.incrementAndGet();
++    try {
++      pool.execute(() -> run(task));
++    } catch (RejectedExecutionException e) {
++      open.decrementAndGet();
++      throw e;
++    }
++  }
++
++  /** Tasks waiting or running. */
++  public int size() {
++    return open.get();
++  }
++
++  private void run(Runnable task) {
++    try {
++      task.run();
++    } catch (RuntimeException e) {
++      LOG.error("Delivery task failed", e);
++    } finally {
++      open.decrementAndGet();
++    }
++  }
++
++  /** Stops accepting, waits for queued and running tasks, then interrupts and drops the rest. */
++  @Override
++  public void close() {
++    pool.shutdown();
++    try {
++      if (!pool.awaitTermination(shutdownWait.toMillis(), TimeUnit.MILLISECONDS)) {
++        LOG.warn("Delivery executor did not finish within {}, stopping it", shutdownWait);
++        pool.shutdownNow();
++      }
++    } catch (InterruptedException e) {
++      pool.shutdownNow();
++      Thread.currentThread().interrupt();
++    }
++  }
++}
+diff --git a/src/main/java/com/video2podcast/job/JobQueue.java b/src/main/java/com/video2podcast/job/JobQueue.java
+index 1ce1565..c04cd40 100644
+--- a/src/main/java/com/video2podcast/job/JobQueue.java
++++ b/src/main/java/com/video2podcast/job/JobQueue.java
+@@ -13,8 +13,8 @@ import org.slf4j.LoggerFactory;
+ 
+ /**
+  * Runs tasks one at a time, in the order they were submitted. The local models are the bottleneck,
+- * so summaries and audio preparation share this one worker. A task that throws is logged and does
+- * not stop the tasks behind it.
++ * so summaries and deferred retries share this one worker. Deliveries run on {@link
++ * DeliveryExecutor}. A task that throws is logged and does not stop the tasks behind it.
+  */
+ public class JobQueue implements AutoCloseable {
+ 
+diff --git a/src/main/java/com/video2podcast/job/RetentionSweeper.java b/src/main/java/com/video2podcast/job/RetentionSweeper.java
+index 9960ae5..5930626 100644
+--- a/src/main/java/com/video2podcast/job/RetentionSweeper.java
++++ b/src/main/java/com/video2podcast/job/RetentionSweeper.java
+@@ -36,7 +36,7 @@ public class RetentionSweeper {
+       try {
+         JobStore.Recovered recovered = store.recover(id);
+         JobStore.Swept swept = store.sweep(id, clock.instant(), true);
+-        if (!swept.expired().isEmpty()) {
++        if (!swept.expired().isEmpty() || swept.removed()) {
+           buttons.refresh(swept.job());
+         } else if (recovered.recovery() == JobStore.Recovery.RESET && !swept.removed()) {
+           buttons.refresh(swept.job() == null ? recovered.job() : swept.job());
+@@ -54,7 +54,7 @@ public class RetentionSweeper {
+     for (String id : ids()) {
+       try {
+         JobStore.Swept swept = store.sweep(id, clock.instant(), false);
+-        if (!swept.expired().isEmpty()) {
++        if (!swept.expired().isEmpty() || swept.removed()) {
+           buttons.refresh(swept.job());
+         }
+       } catch (RuntimeException e) {
+diff --git a/src/test/java/com/video2podcast/bot/AudioButtonTest.java b/src/test/java/com/video2podcast/bot/AudioButtonTest.java
+index e3efaed..754c02d 100644
+--- a/src/test/java/com/video2podcast/bot/AudioButtonTest.java
++++ b/src/test/java/com/video2podcast/bot/AudioButtonTest.java
+@@ -2,12 +2,12 @@ package com.video2podcast.bot;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
+ 
++import com.video2podcast.job.DeliveryExecutor;
+ import com.video2podcast.job.DeliveryService;
+ import com.video2podcast.job.FileKind;
+ import com.video2podcast.job.FileState;
+ import com.video2podcast.job.JobFailure;
+ import com.video2podcast.job.JobFile;
+-import com.video2podcast.job.JobQueue;
+ import com.video2podcast.job.JobRecord;
+ import com.video2podcast.job.JobStore;
+ import com.video2podcast.media.PreparedAudio;
+@@ -22,7 +22,6 @@ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
+-import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.CopyOnWriteArrayList;
+ import java.util.concurrent.CyclicBarrier;
+ import java.util.concurrent.RejectedExecutionException;
+@@ -44,17 +43,16 @@ class AudioButtonTest {
+   private static final int SUMMARY = 701;
+ 
+   /** Keeps the tasks until the test runs them, like a worker that is busy with another job. */
+-  private static final class HeldQueue extends JobQueue {
++  private static final class HeldQueue extends DeliveryExecutor {
+     final List<Runnable> tasks = new CopyOnWriteArrayList<>();
+     boolean reject;
+ 
+     @Override
+-    public CompletableFuture<Void> submit(Runnable task) {
++    public void submit(Runnable task) {
+       if (reject) {
+         throw new RejectedExecutionException("closed");
+       }
+       tasks.add(task);
+-      return new CompletableFuture<>();
+     }
+ 
+     void runAll() {
+@@ -80,8 +78,12 @@ class AudioButtonTest {
+     create("Budget meeting", SUMMARY);
+   }
+ 
++  private SummaryButtonRefresher refresher() {
++    return new SummaryButtonRefresher(gateway, store);
++  }
++
+   private DeliveryCallbackHandler handler(StubAudioPreparer preparer) {
+-    return new DeliveryCallbackHandler(gateway, delivery, preparer, queue);
++    return new DeliveryCallbackHandler(gateway, delivery, preparer, queue, refresher());
+   }
+ 
+   private void create(String title, Integer summaryMessageId) throws IOException {
+@@ -417,7 +419,7 @@ class AudioButtonTest {
+             throw new IllegalStateException("disk");
+           }
+         };
+-    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), queue)
++    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), queue, refresher())
+         .handle(tap(OWNER));
+ 
+     queue.runAll();
+@@ -429,7 +431,7 @@ class AudioButtonTest {
+   }
+ 
+   @Test
+-  void aFailureToReleaseStillRestoresTheButtonAndTellsTheUser() {
++  void aFailureToReleaseStillRefreshesTheButtonFromTheStoreAndTellsTheUser() {
+     gateway.failAudio = true;
+     DeliveryService failing =
+         new DeliveryService(store, clock) {
+@@ -438,12 +440,12 @@ class AudioButtonTest {
+             throw new IllegalStateException("disk");
+           }
+         };
+-    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), queue)
++    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), queue, refresher())
+         .handle(tap(OWNER));
+ 
+     queue.runAll();
+ 
+-    assertThat(labels()).last().isEqualTo("Download audio|Download transcript");
++    assertThat(labels()).last().isEqualTo("Preparing audio…|Download transcript");
+     assertThat(gateway.messages).hasSize(1);
+   }
+ 
+@@ -470,7 +472,7 @@ class AudioButtonTest {
+           }
+         };
+ 
+-    new DeliveryCallbackHandler(gateway, broken, StubAudioPreparer.unchanged(), queue)
++    new DeliveryCallbackHandler(gateway, broken, StubAudioPreparer.unchanged(), queue, refresher())
+         .handle(tap(OWNER));
+ 
+     assertThat(answers()).containsExactly("Something went wrong, please try again.");
+@@ -507,7 +509,8 @@ class AudioButtonTest {
+           }
+         };
+     DeliveryCallbackHandler handler =
+-        new DeliveryCallbackHandler(gateway, racing, StubAudioPreparer.unchanged(), queue);
++        new DeliveryCallbackHandler(
++            gateway, racing, StubAudioPreparer.unchanged(), queue, refresher());
+     Thread first = new Thread(() -> handler.handle(tap(OWNER)));
+     Thread second = new Thread(() -> handler.handle(tap(OWNER)));
+ 
+@@ -542,7 +545,8 @@ class AudioButtonTest {
+             }
+           };
+ 
+-      new DeliveryCallbackHandler(gateway, changing, StubAudioPreparer.unchanged(), queue)
++      new DeliveryCallbackHandler(
++              gateway, changing, StubAudioPreparer.unchanged(), queue, refresher())
+           .handle(tap(OWNER));
+ 
+       String label = transcript == FileState.SENT ? "Transcript sent" : "Sending transcript…";
+@@ -567,7 +571,8 @@ class AudioButtonTest {
+             }
+           };
+       DeliveryCallbackHandler handler =
+-          new DeliveryCallbackHandler(gateway, changing, StubAudioPreparer.unchanged(), queue);
++          new DeliveryCallbackHandler(
++              gateway, changing, StubAudioPreparer.unchanged(), queue, refresher());
+       handler.handle(tap(OWNER));
+       queue.runAll();
+ 
+diff --git a/src/test/java/com/video2podcast/bot/DeliveryCallbackHandlerTest.java b/src/test/java/com/video2podcast/bot/DeliveryCallbackHandlerTest.java
+index 502dd58..fafe4c7 100644
+--- a/src/test/java/com/video2podcast/bot/DeliveryCallbackHandlerTest.java
++++ b/src/test/java/com/video2podcast/bot/DeliveryCallbackHandlerTest.java
+@@ -2,14 +2,15 @@ package com.video2podcast.bot;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
+ 
++import com.video2podcast.job.DeliveryExecutor;
+ import com.video2podcast.job.DeliveryService;
+ import com.video2podcast.job.FileKind;
+ import com.video2podcast.job.FileState;
+ import com.video2podcast.job.JobFile;
+-import com.video2podcast.job.JobQueue;
+ import com.video2podcast.job.JobRecord;
+ import com.video2podcast.job.JobStore;
+ import com.video2podcast.job.JobStoreException;
++import com.video2podcast.support.InlineDeliveryExecutor;
+ import com.video2podcast.support.MutableClock;
+ import java.io.IOException;
+ import java.nio.file.Files;
+@@ -19,6 +20,9 @@ import java.time.Instant;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.TimeUnit;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.io.TempDir;
+@@ -48,7 +52,8 @@ class DeliveryCallbackHandlerTest {
+             gateway,
+             new DeliveryService(store, clock),
+             StubAudioPreparer.unchanged(),
+-            new JobQueue());
++            new InlineDeliveryExecutor(),
++            new SummaryButtonRefresher(gateway, store));
+     create(SUMMARY);
+   }
+ 
+@@ -279,7 +284,12 @@ class DeliveryCallbackHandlerTest {
+           }
+         };
+ 
+-    new DeliveryCallbackHandler(gateway, broken, StubAudioPreparer.unchanged(), new JobQueue())
++    new DeliveryCallbackHandler(
++            gateway,
++            broken,
++            StubAudioPreparer.unchanged(),
++            new InlineDeliveryExecutor(),
++            new SummaryButtonRefresher(gateway, store))
+         .handle(tap(OWNER, ID));
+ 
+     assertThat(answerTexts()).containsExactly("Something went wrong, please try again.");
+@@ -296,7 +306,12 @@ class DeliveryCallbackHandlerTest {
+           }
+         };
+ 
+-    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), new JobQueue())
++    new DeliveryCallbackHandler(
++            gateway,
++            failing,
++            StubAudioPreparer.unchanged(),
++            new InlineDeliveryExecutor(),
++            new SummaryButtonRefresher(gateway, store))
+         .handle(tap(OWNER, ID));
+ 
+     assertThat(gateway.documents).hasSize(1);
+@@ -316,7 +331,12 @@ class DeliveryCallbackHandlerTest {
+           }
+         };
+ 
+-    new DeliveryCallbackHandler(gateway, failing, StubAudioPreparer.unchanged(), new JobQueue())
++    new DeliveryCallbackHandler(
++            gateway,
++            failing,
++            StubAudioPreparer.unchanged(),
++            new InlineDeliveryExecutor(),
++            new SummaryButtonRefresher(gateway, store))
+         .handle(tap(OWNER, ID));
+ 
+     assertThat(gateway.messages).hasSize(1);
+@@ -341,4 +361,76 @@ class DeliveryCallbackHandlerTest {
+ 
+     assertThat(labels()).last().isEqualTo("Download audio|Transcript sent");
+   }
++
++  @Test
++  void aRejectedSubmissionReleasesTheTranscriptRefreshesAndTellsTheUser() {
++    DeliveryExecutor closed =
++        new DeliveryExecutor() {
++          @Override
++          public void submit(Runnable task) {
++            throw new RejectedExecutionException("closed");
++          }
++        };
++    DeliveryCallbackHandler rejecting =
++        new DeliveryCallbackHandler(
++            gateway,
++            new DeliveryService(store, clock),
++            StubAudioPreparer.unchanged(),
++            closed,
++            new SummaryButtonRefresher(gateway, store));
++
++    rejecting.handle(tap(OWNER, ID));
++
++    assertThat(transcriptState()).isEqualTo(FileState.AVAILABLE);
++    assertThat(gateway.documents).isEmpty();
++    assertThat(labels()).last().isEqualTo("Download audio|Download transcript");
++    assertThat(gateway.messages)
++        .singleElement()
++        .satisfies(m ->
++            assertThat(m.html())
++                .isEqualTo("Could not send the transcript. Tap the button to try again."));
++  }
++
++  @Test
++  void theTapReturnsWhileTheUploadIsStillRunningOnADeliveryThread() throws Exception {
++    CountDownLatch uploading = new CountDownLatch(1);
++    CountDownLatch release = new CountDownLatch(1);
++    RecordingGateway slow =
++        new RecordingGateway() {
++          @Override
++          public void sendDocument(long chatId, Path file, String fileName, String caption) {
++            uploading.countDown();
++            try {
++              release.await(10, TimeUnit.SECONDS);
++            } catch (InterruptedException e) {
++              Thread.currentThread().interrupt();
++            }
++            super.sendDocument(chatId, file, fileName, caption);
++          }
++        };
++    try (DeliveryExecutor real = new DeliveryExecutor()) {
++      DeliveryCallbackHandler async =
++          new DeliveryCallbackHandler(
++              slow,
++              new DeliveryService(store, clock),
++              StubAudioPreparer.unchanged(),
++              real,
++              new SummaryButtonRefresher(slow, store));
++
++      async.handle(tap(OWNER, ID));
++
++      assertThat(uploading.await(10, TimeUnit.SECONDS)).isTrue();
++      assertThat(slow.answers)
++          .extracting(RecordingGateway.Answer::text)
++          .containsExactly("Sending transcript…");
++      assertThat(transcriptState()).isEqualTo(FileState.SENDING);
++      assertThat(slow.documents).isEmpty();
++      release.countDown();
++      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
++      while (transcriptState() != FileState.SENT && System.nanoTime() < deadline) {
++        Thread.onSpinWait();
++      }
++      assertThat(transcriptState()).isEqualTo(FileState.SENT);
++    }
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/bot/SummaryButtonRefresherTest.java b/src/test/java/com/video2podcast/bot/SummaryButtonRefresherTest.java
+index 7a446e9..35be8d1 100644
+--- a/src/test/java/com/video2podcast/bot/SummaryButtonRefresherTest.java
++++ b/src/test/java/com/video2podcast/bot/SummaryButtonRefresherTest.java
+@@ -6,75 +6,211 @@ import com.video2podcast.job.FileKind;
+ import com.video2podcast.job.FileState;
+ import com.video2podcast.job.JobFile;
+ import com.video2podcast.job.JobRecord;
++import com.video2podcast.job.JobStore;
++import com.video2podcast.job.JobStoreException;
++import com.video2podcast.support.MutableClock;
++import java.io.IOException;
++import java.nio.file.Path;
+ import java.time.Instant;
+ import java.util.HashMap;
++import java.util.List;
+ import java.util.Map;
++import java.util.Optional;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
+ 
+ class SummaryButtonRefresherTest {
+ 
+   private static final Instant T0 = Instant.parse("2026-11-21T12:00:00Z");
++  private static final String ID = "job-1";
++
++  @TempDir Path dir;
+ 
+   private final RecordingGateway gateway = new RecordingGateway();
+-  private final SummaryButtonRefresher refresher = new SummaryButtonRefresher(gateway);
++  private JobStore store;
++  private SummaryButtonRefresher refresher;
++
++  @BeforeEach
++  void setUp() {
++    store = new JobStore(dir.resolve("work"), new MutableClock(T0));
++    refresher = new SummaryButtonRefresher(gateway, store);
++  }
+ 
+   private static JobRecord job(Integer messageId, Map<FileKind, JobFile> files) {
+-    return new JobRecord("job-1", 42L, 4242L, messageId, "Title", 60, T0, files);
++    return new JobRecord(ID, 42L, 4242L, messageId, "Title", 60, T0, files);
+   }
+ 
+   private static JobFile file(FileState state) {
+     return new JobFile("f", state, T0, null);
+   }
+ 
++  private static Map<FileKind, JobFile> files(FileState audio, FileState transcript) {
++    return Map.of(FileKind.AUDIO, file(audio), FileKind.TRANSCRIPT, file(transcript));
++  }
++
+   @Test
+   void showsTheStoredStatesOnTheSummaryMessage() {
+-    refresher.refresh(
+-        job(
+-            700,
+-            Map.of(
+-                FileKind.AUDIO,
+-                file(FileState.SENT),
+-                FileKind.TRANSCRIPT,
+-                file(FileState.EXPIRED))));
++    JobRecord stored = job(700, files(FileState.SENT, FileState.EXPIRED));
++    store.create(stored);
++
++    refresher.refresh(stored);
+ 
+     assertThat(gateway.buttonEdits).hasSize(1);
+     RecordingGateway.Buttons edit = gateway.buttonEdits.get(0);
+     assertThat(edit.chatId()).isEqualTo(4242L);
+     assertThat(edit.messageId()).isEqualTo(700);
+-    assertThat(edit.buttons())
+-        .isEqualTo(Keyboards.delivery("job-1", FileState.SENT, FileState.EXPIRED));
++    assertThat(edit.buttons()).isEqualTo(Keyboards.delivery(ID, FileState.SENT, FileState.EXPIRED));
++  }
++
++  @Test
++  void buildsTheKeyboardFromTheCurrentRecordNotFromTheOneItWasGiven() {
++    store.create(job(700, files(FileState.AVAILABLE, FileState.AVAILABLE)));
++    store.transition(ID, FileKind.AUDIO, FileState.AVAILABLE, FileState.SENDING);
++    store.transition(ID, FileKind.AUDIO, FileState.SENDING, FileState.SENT);
++    JobRecord old = job(700, files(FileState.AVAILABLE, FileState.SENDING));
++
++    refresher.refresh(old);
++
++    assertThat(gateway.buttonEdits.get(0).buttons())
++        .isEqualTo(Keyboards.delivery(ID, FileState.SENT, FileState.AVAILABLE));
+   }
+ 
+   @Test
+   void countsAMissingFileAsAvailable() {
+-    Map<FileKind, JobFile> files = new HashMap<>();
+-    files.put(FileKind.TRANSCRIPT, file(FileState.EXPIRED));
++    Map<FileKind, JobFile> only = new HashMap<>();
++    only.put(FileKind.TRANSCRIPT, file(FileState.EXPIRED));
++    store.create(job(700, only));
+ 
+-    refresher.refresh(job(700, files));
++    refresher.refresh(job(700, only));
+ 
+     assertThat(gateway.buttonEdits.get(0).buttons())
+-        .isEqualTo(Keyboards.delivery("job-1", FileState.AVAILABLE, FileState.EXPIRED));
++        .isEqualTo(Keyboards.delivery(ID, FileState.AVAILABLE, FileState.EXPIRED));
++  }
++
++  @Test
++  void countsAMissingTranscriptAsAvailable() {
++    Map<FileKind, JobFile> only = new HashMap<>();
++    only.put(FileKind.AUDIO, file(FileState.EXPIRED));
++    store.create(job(700, only));
+ 
+-    gateway.buttonEdits.clear();
+-    refresher.refresh(job(700, Map.of(FileKind.AUDIO, file(FileState.EXPIRED))));
++    refresher.refresh(job(700, only));
+ 
+     assertThat(gateway.buttonEdits.get(0).buttons())
+-        .isEqualTo(Keyboards.delivery("job-1", FileState.EXPIRED, FileState.AVAILABLE));
++        .isEqualTo(Keyboards.delivery(ID, FileState.EXPIRED, FileState.AVAILABLE));
+   }
+ 
+   @Test
+   void doesNothingWithoutASummaryMessage() {
+-    refresher.refresh(job(null, Map.of()));
++    JobRecord stored = job(null, files(FileState.AVAILABLE, FileState.AVAILABLE));
++    store.create(stored);
++
++    refresher.refresh(stored);
+ 
+     assertThat(gateway.buttonEdits).isEmpty();
+   }
+ 
+   @Test
+   void neverThrowsWhenTelegramRejectsTheEdit() {
++    JobRecord stored = job(700, files(FileState.AVAILABLE, FileState.AVAILABLE));
++    store.create(stored);
+     gateway.failButtons = true;
+ 
+-    refresher.refresh(job(700, Map.of()));
++    refresher.refresh(stored);
+ 
+     assertThat(gateway.buttonEdits).isEmpty();
+   }
++
++  @Test
++  void aGoneJobIsShownFromATerminalFallback() {
++    refresher.refresh(job(700, files(FileState.SENT, FileState.EXPIRED)));
++
++    assertThat(gateway.buttonEdits).hasSize(1);
++    assertThat(gateway.buttonEdits.get(0).buttons())
++        .isEqualTo(Keyboards.delivery(ID, FileState.SENT, FileState.EXPIRED));
++  }
++
++  @Test
++  void aGoneJobWithAnUnfinishedFallbackIsNotEdited() {
++    refresher.refresh(job(700, files(FileState.SENT, FileState.AVAILABLE)));
++    refresher.refresh(job(700, files(FileState.SENDING, FileState.SENT)));
++
++    assertThat(gateway.buttonEdits).isEmpty();
++  }
++
++  @Test
++  void aGoneJobWithoutASummaryMessageIsNotEdited() {
++    refresher.refresh(job(null, files(FileState.SENT, FileState.SENT)));
++
++    assertThat(gateway.buttonEdits).isEmpty();
++  }
++
++  @Test
++  void aStoreFailureMeansNoEditAndNoException() {
++    JobStore broken =
++        new JobStore(dir.resolve("broken"), new MutableClock(T0)) {
++          @Override
++          public Optional<JobRecord> load(String jobId) {
++            throw new JobStoreException("disk", new IOException("disk"));
++          }
++        };
++
++    new SummaryButtonRefresher(gateway, broken)
++        .refresh(job(700, files(FileState.SENT, FileState.SENT)));
++
++    assertThat(gateway.buttonEdits).isEmpty();
++  }
++
++  @Test
++  void aFailedEditDoesNotBlockTheNextEditOfTheJob() {
++    JobRecord stored = job(700, files(FileState.AVAILABLE, FileState.AVAILABLE));
++    store.create(stored);
++    gateway.failButtons = true;
++    refresher.refresh(stored);
++    gateway.failButtons = false;
++
++    refresher.refresh(stored);
++
++    assertThat(gateway.buttonEdits).hasSize(1);
++  }
++
++  @Test
++  void editsOfOneJobAreLoadedAndSentOneAtATime() throws Exception {
++    JobRecord stored = job(700, files(FileState.AVAILABLE, FileState.AVAILABLE));
++    store.create(stored);
++    CountDownLatch inEdit = new CountDownLatch(1);
++    CountDownLatch release = new CountDownLatch(1);
++    List<String> order = new java.util.concurrent.CopyOnWriteArrayList<>();
++    RecordingGateway holding =
++        new RecordingGateway() {
++          @Override
++          public void editButtons(long chatId, int messageId, List<InlineButton> buttons) {
++            order.add(buttons.get(0).text());
++            if (inEdit.getCount() > 0) {
++              inEdit.countDown();
++              try {
++                release.await(10, TimeUnit.SECONDS);
++              } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
++              }
++            }
++          }
++        };
++    SummaryButtonRefresher shared = new SummaryButtonRefresher(holding, store);
++
++    CompletableFuture<Void> first = CompletableFuture.runAsync(() -> shared.refresh(stored));
++    assertThat(inEdit.await(10, TimeUnit.SECONDS)).isTrue();
++    store.transition(ID, FileKind.AUDIO, FileState.AVAILABLE, FileState.SENDING);
++    CompletableFuture<Void> second = CompletableFuture.runAsync(() -> shared.refresh(stored));
++
++    assertThat(order).containsExactly("Download audio");
++    release.countDown();
++    first.get(10, TimeUnit.SECONDS);
++    second.get(10, TimeUnit.SECONDS);
++
++    assertThat(order).containsExactly("Download audio", "Preparing audio…");
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/bot/TranscriptButtonTest.java b/src/test/java/com/video2podcast/bot/TranscriptButtonTest.java
+index 6731530..184699c 100644
+--- a/src/test/java/com/video2podcast/bot/TranscriptButtonTest.java
++++ b/src/test/java/com/video2podcast/bot/TranscriptButtonTest.java
+@@ -9,9 +9,9 @@ import com.video2podcast.job.DeliveryService;
+ import com.video2podcast.job.FileKind;
+ import com.video2podcast.job.FileState;
+ import com.video2podcast.job.JobFile;
+-import com.video2podcast.job.JobQueue;
+ import com.video2podcast.job.JobRecord;
+ import com.video2podcast.job.JobStore;
++import com.video2podcast.support.InlineDeliveryExecutor;
+ import com.video2podcast.support.MutableClock;
+ import java.io.IOException;
+ import java.nio.file.Files;
+@@ -81,7 +81,8 @@ class TranscriptButtonTest {
+                 gateway,
+                 new DeliveryService(store, clock),
+                 StubAudioPreparer.unchanged(),
+-                new JobQueue()));
++                new InlineDeliveryExecutor(),
++                new SummaryButtonRefresher(gateway, store)));
+     Instant expires = T0.plus(Duration.ofMinutes(30));
+     store.create(
+         new JobRecord(
+diff --git a/src/test/java/com/video2podcast/config/JobConfigTest.java b/src/test/java/com/video2podcast/config/JobConfigTest.java
+index 398abd5..9036763 100644
+--- a/src/test/java/com/video2podcast/config/JobConfigTest.java
++++ b/src/test/java/com/video2podcast/config/JobConfigTest.java
+@@ -98,6 +98,15 @@ class JobConfigTest {
+         });
+   }
+ 
++  @Test
++  void providesOneDeliveryExecutorWithTwoThreads() {
++    runner()
++        .run(context -> {
++          assertThat(context).hasSingleBean(com.video2podcast.job.DeliveryExecutor.class);
++          assertThat(com.video2podcast.job.DeliveryExecutor.THREADS).isEqualTo(2);
++        });
++  }
++
+   @Test
+   void worksWithoutTelegram() throws IOException {
+     expiredJob();
+diff --git a/src/test/java/com/video2podcast/config/PipelineConfigTest.java b/src/test/java/com/video2podcast/config/PipelineConfigTest.java
+index 26f9f24..360c0d6 100644
+--- a/src/test/java/com/video2podcast/config/PipelineConfigTest.java
++++ b/src/test/java/com/video2podcast/config/PipelineConfigTest.java
+@@ -11,6 +11,7 @@ import com.video2podcast.job.ButtonRefresher;
+ import com.video2podcast.job.DeferredJobRunner;
+ import com.video2podcast.job.DeferredJobs;
+ import com.video2podcast.job.DeferredNotifier;
++import com.video2podcast.job.DeliveryExecutor;
+ import com.video2podcast.job.DeliveryService;
+ import com.video2podcast.job.HealthChecks;
+ import com.video2podcast.job.JobQueue;
+@@ -61,6 +62,7 @@ class PipelineConfigTest {
+         .withBean(SummaryService.class, () -> mock(SummaryService.class))
+         .withBean(JobStore.class, () -> mock(JobStore.class))
+         .withBean(JobQueue.class, () -> mock(JobQueue.class))
++        .withBean(DeliveryExecutor.class, () -> mock(DeliveryExecutor.class))
+         .withBean(UrlValidator.class, UrlValidator::new)
+         .withBean(HealthChecks.class, () -> mock(HealthChecks.class))
+         .withBean(AccessService.class, () -> mock(AccessService.class))
+diff --git a/src/test/java/com/video2podcast/job/DeliveryExecutorTest.java b/src/test/java/com/video2podcast/job/DeliveryExecutorTest.java
+new file mode 100644
+index 0000000..b97d1de
+--- /dev/null
++++ b/src/test/java/com/video2podcast/job/DeliveryExecutorTest.java
+@@ -0,0 +1,208 @@
++package com.video2podcast.job;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++
++import java.time.Duration;
++import java.util.Collections;
++import java.util.List;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++class DeliveryExecutorTest {
++
++  private final DeliveryExecutor executor = new DeliveryExecutor(2, Duration.ofMillis(200));
++
++  @AfterEach
++  void tearDown() {
++    executor.close();
++  }
++
++  @Test
++  void productionUsesTwoThreads() {
++    assertThat(DeliveryExecutor.THREADS).isEqualTo(2);
++    try (DeliveryExecutor production = new DeliveryExecutor()) {
++      assertThat(production.size()).isZero();
++    }
++  }
++
++  @Test
++  void rejectsAThreadCountBelowOne() {
++    assertThatThrownBy(() -> new DeliveryExecutor(0, Duration.ZERO))
++        .isInstanceOf(IllegalArgumentException.class);
++  }
++
++  @Test
++  void atMostTwoTasksRunAtOnceAndTheRestStartInSubmissionOrder() throws Exception {
++    CountDownLatch release = new CountDownLatch(1);
++    CountDownLatch twoRunning = new CountDownLatch(2);
++    CountDownLatch all = new CountDownLatch(5);
++    AtomicInteger running = new AtomicInteger();
++    AtomicInteger maxRunning = new AtomicInteger();
++    List<Integer> started = Collections.synchronizedList(new java.util.ArrayList<>());
++
++    for (int i = 0; i < 5; i++) {
++      int id = i;
++      executor.submit(() -> {
++        maxRunning.accumulateAndGet(running.incrementAndGet(), Math::max);
++        started.add(id);
++        twoRunning.countDown();
++        await(release);
++        running.decrementAndGet();
++        all.countDown();
++      });
++    }
++    assertThat(twoRunning.await(10, TimeUnit.SECONDS)).isTrue();
++
++    assertThat(executor.size()).isEqualTo(5);
++    assertThat(started).containsExactlyInAnyOrder(0, 1);
++    release.countDown();
++    assertThat(all.await(10, TimeUnit.SECONDS)).isTrue();
++
++    assertThat(maxRunning).hasValue(2);
++    assertThat(started).containsExactly(0, 1, 2, 3, 4);
++  }
++
++  @Test
++  void submitDoesNotBlockWhileBothThreadsAreBusy() throws Exception {
++    CountDownLatch release = new CountDownLatch(1);
++    CountDownLatch busy = new CountDownLatch(2);
++    for (int i = 0; i < 2; i++) {
++      executor.submit(() -> {
++        busy.countDown();
++        await(release);
++      });
++    }
++    assertThat(busy.await(10, TimeUnit.SECONDS)).isTrue();
++
++    executor.submit(() -> {});
++
++    assertThat(executor.size()).isEqualTo(3);
++    release.countDown();
++  }
++
++  @Test
++  void aFailingTaskIsLoggedAndDoesNotStopThePool() throws Exception {
++    CountDownLatch next = new CountDownLatch(1);
++
++    for (int i = 0; i < 3; i++) {
++      executor.submit(() -> {
++        throw new IllegalStateException("boom");
++      });
++    }
++    executor.submit(next::countDown);
++
++    assertThat(next.await(10, TimeUnit.SECONDS)).isTrue();
++  }
++
++  @Test
++  void tasksRunOnDaemonThreadsNamedDelivery() throws Exception {
++    java.util.concurrent.atomic.AtomicReference<Thread> seen =
++        new java.util.concurrent.atomic.AtomicReference<>();
++    CountDownLatch done = new CountDownLatch(1);
++
++    executor.submit(() -> {
++      seen.set(Thread.currentThread());
++      done.countDown();
++    });
++
++    assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
++    assertThat(seen.get().getName()).startsWith("delivery-");
++    assertThat(seen.get().isDaemon()).isTrue();
++  }
++
++  @Test
++  void sizeDropsToZeroWhenTasksFinish() throws Exception {
++    CountDownLatch done = new CountDownLatch(1);
++    executor.submit(done::countDown);
++    assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
++
++    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
++    while (executor.size() > 0 && System.nanoTime() < deadline) {
++      Thread.onSpinWait();
++    }
++
++    assertThat(executor.size()).isZero();
++  }
++
++  @Test
++  void submitAfterCloseIsRejectedAndDoesNotCount() {
++    executor.close();
++
++    assertThatThrownBy(() -> executor.submit(() -> {}))
++        .isInstanceOf(RejectedExecutionException.class);
++    assertThat(executor.size()).isZero();
++  }
++
++  @Test
++  void closeWaitsForRunningTasksThatFinishInTime() throws Exception {
++    DeliveryExecutor patient = new DeliveryExecutor(1, Duration.ofSeconds(10));
++    CountDownLatch started = new CountDownLatch(1);
++    AtomicInteger finished = new AtomicInteger();
++    patient.submit(() -> {
++      started.countDown();
++      sleep(100);
++      finished.incrementAndGet();
++    });
++    assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
++
++    patient.close();
++
++    assertThat(finished).hasValue(1);
++  }
++
++  @Test
++  void closeInterruptsATaskThatOutlastsTheWait() throws Exception {
++    CountDownLatch started = new CountDownLatch(1);
++    CountDownLatch interrupted = new CountDownLatch(1);
++    executor.submit(() -> {
++      started.countDown();
++      try {
++        new CountDownLatch(1).await();
++      } catch (InterruptedException e) {
++        interrupted.countDown();
++      }
++    });
++    assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
++
++    executor.close();
++
++    assertThat(interrupted.await(10, TimeUnit.SECONDS)).isTrue();
++  }
++
++  @Test
++  void closeKeepsTheInterruptWhenTheCallerIsInterrupted() throws Exception {
++    DeliveryExecutor slow = new DeliveryExecutor(1, Duration.ofSeconds(30));
++    CountDownLatch started = new CountDownLatch(1);
++    slow.submit(() -> {
++      started.countDown();
++      sleep(5_000);
++    });
++    assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
++
++    Thread.currentThread().interrupt();
++    slow.close();
++
++    assertThat(Thread.interrupted()).isTrue();
++  }
++
++  private static void await(CountDownLatch latch) {
++    try {
++      latch.await(10, TimeUnit.SECONDS);
++    } catch (InterruptedException e) {
++      Thread.currentThread().interrupt();
++    }
++  }
++
++  private static void sleep(long millis) {
++    try {
++      Thread.sleep(millis);
++    } catch (InterruptedException e) {
++      Thread.currentThread().interrupt();
++    }
++  }
++}
+diff --git a/src/test/java/com/video2podcast/job/RetentionSweeperTest.java b/src/test/java/com/video2podcast/job/RetentionSweeperTest.java
+index 1f6c39c..8daf823 100644
+--- a/src/test/java/com/video2podcast/job/RetentionSweeperTest.java
++++ b/src/test/java/com/video2podcast/job/RetentionSweeperTest.java
+@@ -93,13 +93,14 @@ class RetentionSweeperTest {
+   }
+ 
+   @Test
+-  void sweepDoesNotRefreshWhenNothingExpiredNow() throws IOException {
++  void sweepRefreshesWithTheFinalRecordWhenItRemovesAJobWithNothingExpiredNow() throws IOException {
+     Path jobDir = publish("a", FileState.SENT, FileState.SENT, DEADLINE);
+ 
+     sweeper.sweep();
+ 
+     assertThat(jobDir).doesNotExist();
+-    assertThat(refreshed).isEmpty();
++    assertThat(refreshed).hasSize(1);
++    assertThat(refreshed.get(0).files().values()).allMatch(f -> f.state() == FileState.SENT);
+   }
+ 
+   @Test
+@@ -235,7 +236,7 @@ class RetentionSweeperTest {
+   }
+ 
+   @Test
+-  void startupDoesNotRefreshAResetJobWhoseDirectoryIsGone() {
++  void startupRefreshesWithTheFinalRecordWhenTheResetJobsDirectoryWasRemoved() {
+     JobStore mocked = mock(JobStore.class);
+     JobRecord record = new JobRecord("a", 1L, 2L, 3, "T", 1, T0, Map.of());
+     when(mocked.jobIds()).thenReturn(List.of("a"));
+@@ -245,7 +246,7 @@ class RetentionSweeperTest {
+ 
+     new RetentionSweeper(mocked, refreshed::add, clock).recoverAtStartup();
+ 
+-    assertThat(refreshed).isEmpty();
++    assertThat(refreshed).containsExactly(record);
+   }
+ 
+   @Test
+diff --git a/src/test/java/com/video2podcast/support/InlineDeliveryExecutor.java b/src/test/java/com/video2podcast/support/InlineDeliveryExecutor.java
+new file mode 100644
+index 0000000..78aeaf5
+--- /dev/null
++++ b/src/test/java/com/video2podcast/support/InlineDeliveryExecutor.java
+@@ -0,0 +1,12 @@
++package com.video2podcast.support;
++
++import com.video2podcast.job.DeliveryExecutor;
++
++/** Runs every delivery on the calling thread, so a test sees its result right after the tap. */
++public class InlineDeliveryExecutor extends DeliveryExecutor {
++
++  @Override
++  public void submit(Runnable task) {
++    task.run();
++  }
++}
