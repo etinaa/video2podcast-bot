@@ -1,0 +1,90 @@
+diff --git a/docs/host-setup.md b/docs/host-setup.md
+index 115ba79..b587bbe 100644
+--- a/docs/host-setup.md
++++ b/docs/host-setup.md
+@@ -87,11 +87,13 @@ Then, for each build and start:
+ podman machine start                       # once per boot, if the machine is not running
+ cp .env.example .env                       # then set TELEGRAM_BOT_TOKEN and ADMIN_USER_ID
+ podman compose build                       # build the image
+-podman compose up -d                       # start the bot (or: podman compose up -d --build)
++podman compose up -d                       # start the bot
+ podman compose logs -f bot                 # follow the logs
+ podman compose down                        # stop and remove the container (volumes stay)
+ ```
+ 
++To rebuild and restart after a code change, use `podman compose up -d --build --force-recreate`. `podman-compose` keeps the old container when only the image changed, so without `--force-recreate` the container stays on the old image (checked 2026-11-26).
++
+ Only one bot may poll Telegram per token. Stop `./run.sh` before `podman compose up`, and the other way round.
+ 
+ Settings are read from `.env`; `.env.example` lists every variable with its default. Whisper and Ollama default to `http://host.containers.internal:8081` and `:11434`, so `.env` normally needs only the two required values. Do not copy the `localhost` values used by `./run.sh` into a `.env` that the container reads.
+@@ -102,7 +104,7 @@ Settings are read from `.env`; `.env.example` lists every variable with its defa
+ 
+ ```bash
+ podman compose build --no-cache
+-podman compose up -d
++podman compose up -d --force-recreate     # podman-compose keeps the old container when only the image changed
+ podman compose exec bot yt-dlp --version   # the version now in the container
+ ```
+ 
+diff --git a/src/main/java/com/video2podcast/media/StderrClassifier.java b/src/main/java/com/video2podcast/media/StderrClassifier.java
+index c5d45f7..c58188c 100644
+--- a/src/main/java/com/video2podcast/media/StderrClassifier.java
++++ b/src/main/java/com/video2podcast/media/StderrClassifier.java
+@@ -3,22 +3,24 @@ package com.video2podcast.media;
+ import com.video2podcast.job.JobFailure;
+ import java.util.List;
+ import java.util.Locale;
++import java.util.regex.Pattern;
+ 
+ /**
+- * The one table that turns yt-dlp's stderr into a failure kind. The bare {@code age} marker is
+- * broad (it also matches "language"); that tradeoff was accepted by the owner.
++ * The one table that turns yt-dlp's stderr into a failure kind. The markers are substrings, except
++ * {@code age}, which matches only as a whole word (so "age-restricted" and "confirm your age"
++ * match, but "webpage", "language" and "message" do not).
+  */
+ final class StderrClassifier {
+ 
+-  private static final List<String> PRIVATE_MARKERS =
+-      List.of("private", "sign in", "members-only", "age");
++  private static final List<String> PRIVATE_MARKERS = List.of("private", "sign in", "members-only");
++  private static final Pattern AGE_WORD = Pattern.compile("\\bage\\b");
+   private static final List<String> UNSUPPORTED_MARKERS = List.of("unsupported url");
+ 
+   private StderrClassifier() {}
+ 
+   static JobFailure.Kind classify(String stderr) {
+     String text = stderr == null ? "" : stderr.toLowerCase(Locale.ROOT);
+-    if (containsAny(text, PRIVATE_MARKERS)) {
++    if (containsAny(text, PRIVATE_MARKERS) || AGE_WORD.matcher(text).find()) {
+       return JobFailure.Kind.PRIVATE;
+     }
+     if (containsAny(text, UNSUPPORTED_MARKERS)) {
+diff --git a/src/test/java/com/video2podcast/media/StderrClassifierTest.java b/src/test/java/com/video2podcast/media/StderrClassifierTest.java
+index e386cbf..bd6c3d8 100644
+--- a/src/test/java/com/video2podcast/media/StderrClassifierTest.java
++++ b/src/test/java/com/video2podcast/media/StderrClassifierTest.java
+@@ -15,6 +15,23 @@ class StderrClassifierTest {
+     assertThat(StderrClassifier.classify("confirm your age")).isEqualTo(Kind.PRIVATE);
+   }
+ 
++  @Test
++  void ageMatchesOnlyAsWholeWord() {
++    assertThat(StderrClassifier.classify("Sign in to confirm your age")).isEqualTo(Kind.PRIVATE);
++    assertThat(StderrClassifier.classify("This video is age-restricted")).isEqualTo(Kind.PRIVATE);
++    assertThat(StderrClassifier.classify("Age-restricted")).isEqualTo(Kind.PRIVATE);
++    assertThat(StderrClassifier.classify("language")).isNotEqualTo(Kind.PRIVATE);
++    assertThat(StderrClassifier.classify("message")).isNotEqualTo(Kind.PRIVATE);
++  }
++
++  @Test
++  void webpageDownloadErrorIsFailed() {
++    assertThat(
++            StderrClassifier.classify(
++                "ERROR: [youtube] abc: Unable to download webpage: HTTP Error 429"))
++        .isEqualTo(Kind.FAILED);
++  }
++
+   @Test
+   void unsupportedUrl() {
+     assertThat(StderrClassifier.classify("ERROR: Unsupported URL: x")).isEqualTo(Kind.UNSUPPORTED);
