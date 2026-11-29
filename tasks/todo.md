@@ -483,3 +483,16 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Verify: a unit test in `EgressProxyTest` (an idle upstream after a half-close is closed after the timeout and its slot is freed); `./mvnw verify -Dno-it`.
   - Depends on: TD14
   - Files: `media/EgressProxy.java`, `src/test/java/com/video2podcast/media/EgressProxyTest.java`, `tasks/TD14/api.md` or `docs/decisions.md` D19 if the contract changes
+
+- [~] **TD22 [debt]: Retry downloads that YouTube refused as a bot check** (M)
+  - Why: 2026-11-29, after TD17: a YouTube link failed with "Sign in to confirm you're not a bot" and the user got "This video is private or needs a sign-in."; the same link downloaded fine 3 minutes later.
+  - Type: technical task (owner, 2026-11-29): Architect, Developer, both reviewers; no Analyst, no Tester, no Gherkin.
+  - Acceptance:
+    - yt-dlp's bot-check refusal ("confirm you're not a bot") is its own failure kind, not PRIVATE.
+    - On that refusal the same job retries the download quietly a few times with growing pauses (for example 3 attempts after 1, 3 and 5 minutes; the status message keeps showing the download stage).
+    - If every quick retry is refused, the link goes to the existing deferred retry (`deferred-jobs.json`, `DEFERRED_RETRY_INTERVAL`, `DEFERRED_MAX_ATTEMPTS`), and the user is told as for a Whisper/Ollama outage, e.g. "YouTube temporarily refused the download. I will try again later."; when the attempts are used up, the final message is the same as for a service outage.
+    - Any other failure during a retry ends the job with its own message, as today.
+    - `StderrClassifier` matches "private" as a whole word (like "age" in TD15), so a path such as `/private/...` in an error is not PRIVATE.
+  - Verify: unit tests (classifier, quick retries with a fake clock or a configurable pause, hand-over to the deferred queue, final message); `./mvnw verify -Dno-it`; `./mvnw verify -Pmutation`.
+  - Depends on: T18, TD17
+  - Files: `media/StderrClassifier.java`, `media/YtDlpClient.java`, `job/JobFailure.java`, `job/PipelineService.java` or `job/DeferredJobRunner.java`, `bot/UrlMessageHandler.java`, `config/*`, tests, `docs/decisions.md`
