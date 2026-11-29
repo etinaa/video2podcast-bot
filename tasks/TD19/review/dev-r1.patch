@@ -1,0 +1,453 @@
+diff --git a/docs/host-setup.md b/docs/host-setup.md
+index 5c72bc0..5d60035 100644
+--- a/docs/host-setup.md
++++ b/docs/host-setup.md
+@@ -136,6 +136,10 @@ When Whisper or Ollama is down, the bot keeps the link instead of failing it. Th
+ - `DEFERRED_RETRY_INTERVAL` (default `PT2H`): the wait between two retry passes, also before the first pass after a start.
+ - `DEFERRED_MAX_ATTEMPTS` (default `12`, at least 1): retries per link before the bot tells the user to send it again; 12 at two hours is about 24 hours.
+ 
++### Pending access requests (TD19)
++
++`MAX_PENDING_REQUESTS` (default `20`; a positive integer, anything else, including an empty value, stops the bot at start) is the most access requests that may wait for the owner. Beyond it a new user's `/start` gets "Too many access requests right now, please try again later." (at most one per minute per user), nothing is stored and the owner gets no message. Approve or deny requests to free places. Lowering the limit below the current number of requests removes none of them; new users are refused until the count is below the limit. The refusal is logged as `Access request from user <id> refused: too many pending requests`.
++
+ ### Bot check by YouTube (TD22)
+ 
+ Sometimes YouTube refuses a download with "Sign in to confirm you're not a bot", and the same link works a few minutes later. The bot treats this as its own failure (not "private"): the job waits and runs `yt-dlp` again in the same job, quietly (the status message keeps "Downloading…"). `BOT_CHECK_RETRY_PAUSES` (default `PT30S,PT1M,PT2M`) lists the waits before each retry: comma-separated ISO-8601 durations, here three retries and 3.5 minutes at most; an empty value turns the quick retries off; a negative duration stops the bot at start. The retries hold the single job worker, so other users' jobs wait behind them.
+diff --git a/src/main/java/com/video2podcast/access/AccessService.java b/src/main/java/com/video2podcast/access/AccessService.java
+index a35503d..9ee3bc5 100644
+--- a/src/main/java/com/video2podcast/access/AccessService.java
++++ b/src/main/java/com/video2podcast/access/AccessService.java
+@@ -35,6 +35,9 @@ public class AccessService {
+ 
+     /** The user was denied recently and may ask again at {@code until}. */
+     record CoolingDown(Instant until) implements RequestOutcome {}
++
++    /** The limit of waiting requests is reached; nothing was stored. */
++    record TooManyRequests() implements RequestOutcome {}
+   }
+ 
+   /** The result of {@link #deny}. */
+@@ -47,15 +50,18 @@ public class AccessService {
+   private final AccessStore store;
+   private final long ownerId;
+   private final Duration cooldown;
++  private final int maxPendingRequests;
+   private final Clock clock;
+   private final Map<Long, Instant> lastRefusal = new HashMap<>();
+ 
+   private AccessState state;
+ 
+-  public AccessService(AccessStore store, long ownerId, Duration cooldown, Clock clock) {
++  public AccessService(
++      AccessStore store, long ownerId, Duration cooldown, int maxPendingRequests, Clock clock) {
+     this.store = store;
+     this.ownerId = ownerId;
+     this.cooldown = cooldown;
++    this.maxPendingRequests = maxPendingRequests;
+     this.clock = clock;
+     this.state = store.load();
+   }
+@@ -84,7 +90,10 @@ public class AccessService {
+     return findPending(userId);
+   }
+ 
+-  /** Stores an access request from an unknown user, unless one is pending or cooling down. */
++  /**
++   * Stores an access request from an unknown user, unless one is pending, cooling down or the
++   * pending limit is reached.
++   */
+   public synchronized RequestOutcome requestAccess(
+       long userId, String username, String displayName) {
+     if (isAllowed(userId)) {
+@@ -104,6 +113,15 @@ public class AccessService {
+     if (until.isPresent()) {
+       return new RequestOutcome.CoolingDown(until.get());
+     }
++    int waiting = state.pending().size();
++    if (waiting >= maxPendingRequests) {
++      LOG.info(
++          "Access request from user {} refused: too many pending requests ({} pending, limit {})",
++          userId,
++          waiting,
++          maxPendingRequests);
++      return new RequestOutcome.TooManyRequests();
++    }
+     PendingRequest request = new PendingRequest(userId, username, displayName, now, null);
+     List<PendingRequest> pending = new ArrayList<>(state.pending());
+     pending.add(request);
+diff --git a/src/main/java/com/video2podcast/bot/UnknownUserHandler.java b/src/main/java/com/video2podcast/bot/UnknownUserHandler.java
+index a0801b5..bedd2b2 100644
+--- a/src/main/java/com/video2podcast/bot/UnknownUserHandler.java
++++ b/src/main/java/com/video2podcast/bot/UnknownUserHandler.java
+@@ -54,6 +54,8 @@ class UnknownUserHandler {
+               "Your request was declined. You can ask again after "
+                   + UNTIL.format(cooling.until())
+                   + ".");
++      case RequestOutcome.TooManyRequests _ ->
++          replyLimited(sender, "Too many access requests right now, please try again later.");
+       case RequestOutcome.AlreadyAllowed _ ->
+           gateway.sendMessage(sender.chatId(), helpText, List.of());
+     }
+diff --git a/src/main/java/com/video2podcast/config/AccessConfig.java b/src/main/java/com/video2podcast/config/AccessConfig.java
+index 51b10fa..08b2d9a 100644
+--- a/src/main/java/com/video2podcast/config/AccessConfig.java
++++ b/src/main/java/com/video2podcast/config/AccessConfig.java
+@@ -22,6 +22,10 @@ public class AccessConfig {
+   @Bean
+   AccessService accessService(AccessStore store, AppProperties props, Clock clock) {
+     return new AccessService(
+-        store, props.telegram().adminUserId(), props.access().requestCooldown(), clock);
++        store,
++        props.telegram().adminUserId(),
++        props.access().requestCooldown(),
++        props.access().maxPendingRequests(),
++        clock);
+   }
+ }
+diff --git a/src/main/java/com/video2podcast/config/AppProperties.java b/src/main/java/com/video2podcast/config/AppProperties.java
+index 776a594..b4a0359 100644
+--- a/src/main/java/com/video2podcast/config/AppProperties.java
++++ b/src/main/java/com/video2podcast/config/AppProperties.java
+@@ -19,7 +19,13 @@ public record AppProperties(
+   /** {@code apiUrl} overrides the Telegram Bot API base URL (blank means the real API). */
+   public record Telegram(String botToken, long adminUserId, boolean enabled, String apiUrl) {}
+ 
+-  public record Access(Path file, Duration requestCooldown) {}
++  public record Access(Path file, Duration requestCooldown, int maxPendingRequests) {
++    public Access {
++      if (maxPendingRequests < 1) {
++        throw new IllegalArgumentException("MAX_PENDING_REQUESTS must be at least 1");
++      }
++    }
++  }
+ 
+   /**
+    * {@code numCtx} is sent as {@code options.num_ctx} on every request; {@code timeout} is how long
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index a8e4bbd..3d39ff2 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -11,6 +11,7 @@ app:
+   access:
+     file: ${ACCESS_FILE:/data/allowed-users.json}
+     request-cooldown: ${ACCESS_REQUEST_COOLDOWN:PT24H}
++    max-pending-requests: ${MAX_PENDING_REQUESTS:20}
+   ollama:
+     base-url: ${OLLAMA_BASE_URL:http://host.containers.internal:11434}
+     model: ${OLLAMA_MODEL:qwen3:32b}
+diff --git a/src/test/java/com/video2podcast/access/AccessServiceTest.java b/src/test/java/com/video2podcast/access/AccessServiceTest.java
+index 6219b67..24d924c 100644
+--- a/src/test/java/com/video2podcast/access/AccessServiceTest.java
++++ b/src/test/java/com/video2podcast/access/AccessServiceTest.java
+@@ -1,6 +1,7 @@
+ package com.video2podcast.access;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
+ import static org.assertj.core.api.Assertions.tuple;
+ 
+ import com.video2podcast.access.AccessService.RemoveResult;
+@@ -18,7 +19,10 @@ class AccessServiceTest {
+   private static final long OWNER = 1;
+   private static final long ANN = 100;
+   private static final long BOB = 200;
++  private static final long CAL = 300;
++  private static final long DAN = 400;
+   private static final Duration COOLDOWN = Duration.ofHours(24);
++  private static final int LIMIT = 2;
+ 
+   @TempDir Path dir;
+ 
+@@ -33,7 +37,15 @@ class AccessServiceTest {
+   }
+ 
+   private AccessService newService() {
+-    return new AccessService(new AccessStore(file), OWNER, COOLDOWN, clock);
++    return new AccessService(new AccessStore(file), OWNER, COOLDOWN, LIMIT, clock);
++  }
++
++  private String readFile() {
++    try {
++      return java.nio.file.Files.readString(file);
++    } catch (java.io.IOException e) {
++      throw new java.io.UncheckedIOException(e);
++    }
+   }
+ 
+   @Test
+@@ -126,6 +138,100 @@ class AccessServiceTest {
+         .containsExactly(tuple(ANN, null), tuple(BOB, 9));
+   }
+ 
++  @Test
++  void requestsBeyondTheLimitAreRefusedWithoutChangingTheState() {
++    service.requestAccess(ANN, "ann", "Ann");
++    service.requestAccess(BOB, "bob", "Bob");
++    String before = readFile();
++
++    assertThat(service.requestAccess(CAL, "cal", "Cal"))
++        .isEqualTo(new RequestOutcome.TooManyRequests());
++
++    assertThat(service.pending()).extracting(PendingRequest::id).containsExactly(ANN, BOB);
++    assertThat(readFile()).isEqualTo(before);
++  }
++
++  @Test
++  void aPendingAllowedOrCoolingDownUserIsNotRefusedAtTheLimit() {
++    service.requestAccess(ANN, "ann", "Ann");
++    service.requestAccess(BOB, "bob", "Bob");
++
++    assertThat(service.requestAccess(ANN, "ann", "Ann"))
++        .isInstanceOf(RequestOutcome.AlreadyPending.class);
++    assertThat(service.requestAccess(OWNER, null, "Owner"))
++        .isInstanceOf(RequestOutcome.AlreadyAllowed.class);
++    service.deny(BOB, OWNER);
++    service.requestAccess(CAL, "cal", "Cal");
++    assertThat(service.requestAccess(BOB, "bob", "Bob"))
++        .isInstanceOf(RequestOutcome.CoolingDown.class);
++  }
++
++  @Test
++  void approvingOrDenyingFreesAPlaceAndTheLimitSurvivesRestart() {
++    service.requestAccess(ANN, "ann", "Ann");
++    service.requestAccess(BOB, "bob", "Bob");
++
++    assertThat(newService().requestAccess(CAL, "cal", "Cal"))
++        .isInstanceOf(RequestOutcome.TooManyRequests.class);
++    service.allow(ANN, "ann", OWNER);
++    assertThat(service.requestAccess(CAL, "cal", "Cal")).isInstanceOf(RequestOutcome.Created.class);
++    assertThat(service.requestAccess(DAN, "dan", "Dan"))
++        .isInstanceOf(RequestOutcome.TooManyRequests.class);
++    service.deny(BOB, OWNER);
++    assertThat(service.requestAccess(DAN, "dan", "Dan")).isInstanceOf(RequestOutcome.Created.class);
++  }
++
++  @Test
++  void aLoweredLimitKeepsExistingRequestsAndRefusesNewOnes() {
++    service.requestAccess(ANN, "ann", "Ann");
++    service.requestAccess(BOB, "bob", "Bob");
++    AccessService lowered = new AccessService(new AccessStore(file), OWNER, COOLDOWN, 1, clock);
++
++    assertThat(lowered.pending()).hasSize(2);
++    assertThat(lowered.requestAccess(CAL, "cal", "Cal"))
++        .isInstanceOf(RequestOutcome.TooManyRequests.class);
++    assertThat(lowered.pending()).hasSize(2);
++  }
++
++  @Test
++  void parallelRequestsForTheLastPlaceAdmitExactlyOne() throws Exception {
++    service.requestAccess(ANN, "ann", "Ann");
++    var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
++    try {
++      var start = new java.util.concurrent.CountDownLatch(1);
++      var a =
++          pool.submit(() -> {
++            start.await();
++            return service.requestAccess(BOB, "bob", "Bob");
++          });
++      var b =
++          pool.submit(() -> {
++            start.await();
++            return service.requestAccess(CAL, "cal", "Cal");
++          });
++      start.countDown();
++
++      assertThat(java.util.List.<Object>of(a.get(), b.get()))
++          .anyMatch(r -> r instanceof RequestOutcome.Created)
++          .anyMatch(r -> r instanceof RequestOutcome.TooManyRequests);
++      assertThat(service.pending()).hasSize(2);
++    } finally {
++      pool.shutdownNow();
++    }
++  }
++
++  @Test
++  void aFailedSaveLeavesTheLimitCountUnchanged() throws Exception {
++    service.requestAccess(ANN, "ann", "Ann");
++    java.nio.file.Files.delete(file);
++    java.nio.file.Files.createDirectory(file);
++
++    assertThatThrownBy(() -> service.requestAccess(BOB, "bob", "Bob"))
++        .isInstanceOf(RuntimeException.class);
++
++    assertThat(service.pending()).extracting(PendingRequest::id).containsExactly(ANN);
++  }
++
+   @Test
+   void denyingAPendingRequestRemovesItAndStartsTheCooldown() {
+     service.requestAccess(ANN, "ann", "Ann");
+diff --git a/src/test/java/com/video2podcast/bot/AdminCommandsTest.java b/src/test/java/com/video2podcast/bot/AdminCommandsTest.java
+index fe0f860..6cb9976 100644
+--- a/src/test/java/com/video2podcast/bot/AdminCommandsTest.java
++++ b/src/test/java/com/video2podcast/bot/AdminCommandsTest.java
+@@ -45,7 +45,7 @@ class AdminCommandsTest {
+   }
+ 
+   private AccessService newAccess() {
+-    return new AccessService(new AccessStore(file), OWNER, Duration.ofHours(24), clock);
++    return new AccessService(new AccessStore(file), OWNER, Duration.ofHours(24), 10_000, clock);
+   }
+ 
+   // --- request notification ---
+diff --git a/src/test/java/com/video2podcast/bot/BotUpdateHandlerTest.java b/src/test/java/com/video2podcast/bot/BotUpdateHandlerTest.java
+index 4dd1f63..caec8ed 100644
+--- a/src/test/java/com/video2podcast/bot/BotUpdateHandlerTest.java
++++ b/src/test/java/com/video2podcast/bot/BotUpdateHandlerTest.java
+@@ -45,7 +45,11 @@ class BotUpdateHandlerTest {
+   void setUp() {
+     access =
+         new AccessService(
+-            new AccessStore(dir.resolve("allowed-users.json")), OWNER, Duration.ofHours(24), clock);
++            new AccessStore(dir.resolve("allowed-users.json")),
++            OWNER,
++            Duration.ofHours(24),
++            2,
++            clock);
+     access.allow(ALLOWED, "ann", OWNER);
+     handler = new BotUpdateHandler(gateway, access, urls, deliveries);
+   }
+@@ -179,6 +183,45 @@ class BotUpdateHandlerTest {
+     assertThat(access.pending()).hasSize(1);
+   }
+ 
++  @Test
++  void startAtTheLimitGetsTheRefusalOncePerMinuteAndNothingIsStoredOrSent() {
++    handler.handle(update(message("private", 11L, 201, "/start")));
++    handler.handle(update(message("private", 12L, 202, "/start")));
++    int ownerMessages = sentTo(OWNER).size();
++
++    handler.handle(update(message("private", 9L, STRANGER, "/start")));
++    handler.handle(update(message("private", 9L, STRANGER, "/start")));
++    clock.advance(Duration.ofSeconds(59));
++    handler.handle(update(message("private", 9L, STRANGER, "/start")));
++    clock.advance(Duration.ofSeconds(1));
++    handler.handle(update(message("private", 9L, STRANGER, "/start")));
++
++    assertThat(sentTo(9L))
++        .extracting(RecordingGateway.Sent::html)
++        .containsExactly(
++            "Too many access requests right now, please try again later.",
++            "Too many access requests right now, please try again later.");
++    assertThat(sentTo(9L)).allSatisfy(sent -> assertThat(sent.buttons()).isEmpty());
++    assertThat(sentTo(OWNER)).hasSize(ownerMessages);
++    assertThat(access.pending()).extracting(p -> p.id()).containsExactly(201L, 202L);
++  }
++
++  @Test
++  void aFreedPlaceAdmitsTheNextStartEvenInsideTheRefusalMinute() {
++    handler.handle(update(message("private", 11L, 201, "/start")));
++    handler.handle(update(message("private", 12L, 202, "/start")));
++    handler.handle(update(message("private", 9L, STRANGER, "/start")));
++    access.deny(201, OWNER);
++
++    handler.handle(update(message("private", 9L, STRANGER, "/start")));
++
++    assertThat(sentTo(9L))
++        .extracting(RecordingGateway.Sent::html)
++        .last()
++        .isEqualTo("Access requested. The owner will review it.");
++    assertThat(access.pending()).extracting(p -> p.id()).containsExactly(202L, (long) STRANGER);
++  }
++
+   @Test
+   void startDuringTheCooldownExplainsWhenToAskAgain() {
+     handler.handle(update(message("private", 9L, STRANGER, "/start")));
+diff --git a/src/test/java/com/video2podcast/bot/TranscriptButtonTest.java b/src/test/java/com/video2podcast/bot/TranscriptButtonTest.java
+index 184699c..cf3fb8f 100644
+--- a/src/test/java/com/video2podcast/bot/TranscriptButtonTest.java
++++ b/src/test/java/com/video2podcast/bot/TranscriptButtonTest.java
+@@ -68,7 +68,11 @@ class TranscriptButtonTest {
+   void setUp() throws IOException {
+     AccessService access =
+         new AccessService(
+-            new AccessStore(dir.resolve("allowed-users.json")), OWNER, Duration.ofHours(24), clock);
++            new AccessStore(dir.resolve("allowed-users.json")),
++            OWNER,
++            Duration.ofHours(24),
++            20,
++            clock);
+     access.allow(USER, "ann", OWNER);
+     access.allow(202, "bob", OWNER);
+     store = new JobStore(dir.resolve("work"), clock);
+diff --git a/src/test/java/com/video2podcast/config/AppPropertiesTest.java b/src/test/java/com/video2podcast/config/AppPropertiesTest.java
+index dc5d88a..8baa69d 100644
+--- a/src/test/java/com/video2podcast/config/AppPropertiesTest.java
++++ b/src/test/java/com/video2podcast/config/AppPropertiesTest.java
+@@ -62,6 +62,38 @@ class AppPropertiesTest {
+         .hasMessageContaining("DEFERRED_MAX_ATTEMPTS");
+   }
+ 
++  @Test
++  void pendingRequestLimitDefaultsToTwenty() {
++    assertThat(props.access().maxPendingRequests()).isEqualTo(20);
++  }
++
++  @Test
++  void pendingRequestLimitMustBePositive() {
++    assertThat(new AppProperties.Access(Path.of("a"), Duration.ofHours(1), 1).maxPendingRequests())
++        .isEqualTo(1);
++    for (int bad : new int[] {0, -1}) {
++      assertThatThrownBy(() -> new AppProperties.Access(Path.of("a"), Duration.ofHours(1), bad))
++          .isInstanceOf(IllegalArgumentException.class)
++          .hasMessageContaining("MAX_PENDING_REQUESTS");
++    }
++  }
++
++  @org.junit.jupiter.params.ParameterizedTest
++  @org.junit.jupiter.params.provider.ValueSource(
++      strings = {"0", "-3", "1.5", "abc", "", "  ", "99999999999"})
++  void badPendingRequestLimitValuesFailTheBinding(String value) {
++    var binder =
++        new org.springframework.boot.context.properties.bind.Binder(
++            new org.springframework.boot.context.properties.source.MapConfigurationPropertySource(
++                java.util.Map.of(
++                    "app.access.file", "a.json",
++                    "app.access.request-cooldown", "PT24H",
++                    "app.access.max-pending-requests", value)));
++
++    assertThatThrownBy(() -> binder.bindOrCreate("app.access", AppProperties.Access.class))
++        .isInstanceOf(org.springframework.boot.context.properties.bind.BindException.class);
++  }
++
+   @Test
+   void accessServiceKnowsTheConfiguredOwner() {
+     assertThat(accessService.isOwner(42L)).isTrue();
+diff --git a/src/test/java/com/video2podcast/config/JobConfigTest.java b/src/test/java/com/video2podcast/config/JobConfigTest.java
+index 7373ca6..e24757e 100644
+--- a/src/test/java/com/video2podcast/config/JobConfigTest.java
++++ b/src/test/java/com/video2podcast/config/JobConfigTest.java
+@@ -38,7 +38,7 @@ class JobConfigTest {
+   private AppProperties props() {
+     return new AppProperties(
+         new AppProperties.Telegram("123:abc", 1L, true, ""),
+-        new AppProperties.Access(Path.of("a.json"), Duration.ofHours(24)),
++        new AppProperties.Access(Path.of("a.json"), Duration.ofHours(24), 20),
+         new AppProperties.Ollama("http://localhost:11434", "m", 8192, Duration.ofMinutes(10)),
+         new AppProperties.Whisper("http://localhost:8081", Duration.ofMinutes(10)),
+         new AppProperties.Jobs(
+diff --git a/src/test/java/com/video2podcast/config/PipelineConfigTest.java b/src/test/java/com/video2podcast/config/PipelineConfigTest.java
+index be29ed0..1fe924d 100644
+--- a/src/test/java/com/video2podcast/config/PipelineConfigTest.java
++++ b/src/test/java/com/video2podcast/config/PipelineConfigTest.java
+@@ -37,7 +37,7 @@ class PipelineConfigTest {
+   private static AppProperties props() {
+     return new AppProperties(
+         new AppProperties.Telegram("123:abc", 1L, true, ""),
+-        new AppProperties.Access(Path.of("a.json"), Duration.ofHours(24)),
++        new AppProperties.Access(Path.of("a.json"), Duration.ofHours(24), 20),
+         new AppProperties.Ollama("http://localhost:11434", "m", 8192, Duration.ofMinutes(10)),
+         new AppProperties.Whisper("http://localhost:8081", Duration.ofMinutes(10)),
+         new AppProperties.Jobs(
+diff --git a/src/test/java/com/video2podcast/config/TelegramConfigTest.java b/src/test/java/com/video2podcast/config/TelegramConfigTest.java
+index d77c777..b59988d 100644
+--- a/src/test/java/com/video2podcast/config/TelegramConfigTest.java
++++ b/src/test/java/com/video2podcast/config/TelegramConfigTest.java
+@@ -25,7 +25,7 @@ class TelegramConfigTest {
+   private static AppProperties props(String token, long admin, boolean enabled) {
+     return new AppProperties(
+         new AppProperties.Telegram(token, admin, enabled, ""),
+-        new AppProperties.Access(Path.of("a.json"), Duration.ofHours(24)),
++        new AppProperties.Access(Path.of("a.json"), Duration.ofHours(24), 20),
+         new AppProperties.Ollama("http://localhost:11434", "m", 8192, Duration.ofMinutes(10)),
+         new AppProperties.Whisper("http://localhost:8081", Duration.ofMinutes(10)),
+         new AppProperties.Jobs(

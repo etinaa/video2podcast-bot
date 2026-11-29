@@ -459,7 +459,7 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: T8
   - Files: `media/FfmpegRunner.java`, `media/ChunkSplitter.java`, `job/PipelineService.java`, `transcript/TranscriptionClient.java`, `src/features` (T8, T9, T11, T19), `src/it`, tests
 
-- [~] **TD19 [debt]: Limit pending access requests** (S)
+- [x] **TD19 [debt]: Limit pending access requests** (S)
   - Why: review 2026-11-26, finding 3. Every new account's `/start` adds a stored request and a message to the owner; the rate limit is per user only.
   - Type: product task (owner, 2026-11-29): full team.
   - Acceptance:
