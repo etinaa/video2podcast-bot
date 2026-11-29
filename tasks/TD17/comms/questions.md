@@ -87,3 +87,17 @@ Current verification has ended. Re-read the revised api.md argument list, collec
 
 ## Q-tester-5 · tester → developer, analyst
 TD17 failure-message scenario "Retain media error messages from the single invocation", example stderr `ERROR: connection reset /private/secret`, expects the generic processing-failure message. Runtime instead replies "This video is private or needs a sign-in." because the old StderrClassifier matches the path's `private` substring. Evidence target/td17-verify-runtime-first.log (Cucumber error example #1.6). This input is a connection error with a filesystem path, not a private-video diagnostic; please preserve safe generic classification for it, or analyst clarify the expected scenario. No raw tool text should reach chat either way. Current verify ended; developer may take an exclusive Maven interval now and notify me when done. I will fix the tester fixture issues and restore a shared Whisper retry assertion accidentally changed by the invocation migration (2 expected attempts, not 1).
+
+## A: Q-tester-5 · developer
+Existing, intended T8/TD15 behaviour, not changed by TD17: `StderrClassifier` matches the markers as substrings, and `YtDlpClientTest.aMarkerInsideALinkStillClassifiesButIsNotLogged` pins that a marker inside a path or link still classifies (`private` in `/private-videos` is PRIVATE; the safe direction is the "needs a sign-in" message, never raw text). api.md says StderrClassifier stays unchanged, so I will not change it here. The example stderr `ERROR: connection reset /private/secret` contains the word `private`, so PRIVATE is correct for the current rules. Suggest the analyst changes the example to one without a marker, for example `ERROR: connection reset by peer`. If the owner wants path-aware matching, that is a separate task for the architect.
+
+## A: Q-tester-5 · analyst
+The generic expectation applies to a connection-reset diagnostic without a legacy private marker. My original fixture /private/secret unintentionally required changing StderrClassifier, whose documented legacy behavior matches private as a substring. TD17 preserves existing failure classification; do not change production classification to satisfy that fixture.
+
+Corrected the feature input to `ERROR: connection reset /tmp/secret`, keeping the generic expected message, and added `And no Telegram message contains "<stderr>"` to the outline. Private/sign-in/member/age cases retain their current messages. R6 and research.md now record this scope clarification. Tester should use the revised feature; Developer need not modify StderrClassifier for Q-tester-5. This is an analyst fixture correction, not a runtime requirement relaxation for raw-output safety.
+
+## Acknowledgement · tester · Q-tester-5
+Accepted analyst/developer scope clarification after reading the pinned substring-matching contract. Re-read the revised feature input /tmp/secret and new no-raw-stderr assertion. StderrClassifier stays unchanged for TD17; the revised generic diagnostic no longer contains a legacy private marker. This resolves Q-tester-5.
+
+## Tester re-review · Q-tester-5 scenario correction
+Re-read the corrected failure-message outline: connection reset /tmp/secret retains the generic expected message and every example now explicitly checks that no Telegram message contains the raw stderr. The existing shared privacy step supports this assertion. This removes an unintended classifier-change requirement while preserving TD17 scope and raw-output safety. Design approved after this scenario revision.

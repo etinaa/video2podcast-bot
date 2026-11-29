@@ -225,6 +225,7 @@ Feature: Acquire metadata and a size-bounded source in one yt-dlp run
     And the single yt-dlp mock exits with code 1 and stderr "<stderr>"
     When the user sends "http://videos.example/video" in a private chat
     Then the bot replies with "<message>"
+    And no Telegram message contains "<stderr>"
     And no working directory for this submission remains
     And no successful Telegram summary or download keyboard is sent for it
     And the Telegram mock receives no sendAudio or sendDocument request
@@ -235,7 +236,7 @@ Feature: Acquire metadata and a size-bounded source in one yt-dlp run
       | ERROR: This video is members-only        | This video is private or needs a sign-in.            |
       | ERROR: Confirm your age                  | This video is private or needs a sign-in.            |
       | ERROR: Unsupported URL                   | This link is not a supported video.                  |
-      | ERROR: connection reset /private/secret  | Could not process this video. Please try again later. |
+      | ERROR: connection reset /tmp/secret  | Could not process this video. Please try again later. |
 
   @R1 @R6
   Scenario Outline: A zero exit without one completed nonempty source is not success

@@ -25,3 +25,15 @@ Developer requested an exclusive Maven interval for a unit verification; tester 
 ## Runtime finding Q-tester-4
 
 The existing real XSPF playlist emits no pre_process metadata tag when the playlist_index filter skips early. MetadataProjectionIT therefore sees generic FAILED instead of the required unsupported message. Sent process evidence to architect/developer; retained the assertion. This is a production contract issue, not missing implementation or a fake-process artifact.
+
+## First complete runtime execution
+
+`target/td17-verify-runtime-first.log`: 1205 unit tests passed; Cucumber executed 563 scenarios (531 passed, 32 failed). Integration aggregate: 658 test cases, 25 failures / 8 errors (includes the standalone playlist regression). Every failing case was inspected:
+
+- 20 existing T9/T19 failures came from an accidental tester migration edit changing the shared "exactly twice" Whisper assertion to one attempt. Restored the original two-attempt assertion; unrelated unit/production behavior unchanged.
+- Four new real duration cases had an unnecessary extractor media probe because the tester page omitted encodingFormat. Added MIME metadata to give the extractor a direct media result; strict no-payload assertions retained.
+- Five held-stream cases did not get actual file bytes across the threshold before the downloader's next blocking read. Increased finite prefix to 4 MiB; the held remainder and active-cancellation expectations remain.
+- Real collection cases (standalone and TD17) found the production playlist evidence regression (Q-tester-4). Architect/developer added same-run playlist:v2p-playlist; tester re-reviewed api.md/D21 after this run, renewed design approval, and aligned fake collection metadata / argument assertion.
+- One stderr example unintentionally contained a legacy private marker in a path (Q-tester-5). Analyst corrected it to /tmp/secret and added raw-output privacy assertion; documented legacy classification stays unchanged.
+
+Test source corrections are ready. Waiting for the developer's exclusive unit verification interval to finish before formatting/running tests. No test has been skipped or relaxed.

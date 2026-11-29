@@ -47,6 +47,7 @@ The default limit is **2 GB**, supplied by `MAX_DOWNLOAD_SIZE`. It limits the do
 
 ### R6 — Preserve existing media failure messages
 
+- Retain the existing stderr classifier for these legacy failures; refining broad private/sign-in/member/age marker detection is outside TD17. Generic-error fixtures must not contain those legacy markers (Q-tester-5).
 - Private/sign-in/member-only/age-restricted refusal: `This video is private or needs a sign-in.`
 - Unsupported URL, blocked destination, collection, or unusable duration: `This link is not a supported video.`
 - Live stream: `Live streams are not supported.`
