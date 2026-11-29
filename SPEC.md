@@ -57,7 +57,7 @@ Compose down: podman compose down
 Host (once):  ollama pull qwen3:32b
 Host (run):   whisper-server --model <path-to-ggml-large-v3-turbo.bin> --port 8081
 ```
-Required env vars: `TELEGRAM_BOT_TOKEN`, `ADMIN_USER_ID`, `ACCESS_FILE` (default `/data/allowed-users.json`, on a separate volume from the job files), `OLLAMA_BASE_URL` (default `http://host.containers.internal:11434`), `OLLAMA_MODEL` (default `qwen3:32b`), `WHISPER_BASE_URL` (default `http://host.containers.internal:8081`), `WHISPER_TIMEOUT` (default `PT10M`), `WORK_DIR`, `MAX_VIDEO_DURATION` (default `PT3H`), `JOB_RETENTION` (default `PT1H`), `METADATA_TIMEOUT` (default `PT1M`), `DOWNLOAD_TIMEOUT` (default `PT30M`), `FFMPEG_TIMEOUT` (default `PT30M`), `ACCESS_REQUEST_COOLDOWN` (default `PT24H`), `DEFERRED_RETRY_INTERVAL` (default `PT2H`), `DEFERRED_MAX_ATTEMPTS` (default `12`). They are read from the environment only and never committed.
+Required env vars: `TELEGRAM_BOT_TOKEN`, `ADMIN_USER_ID`, `ACCESS_FILE` (default `/data/allowed-users.json`, on a separate volume from the job files), `OLLAMA_BASE_URL` (default `http://host.containers.internal:11434`), `OLLAMA_MODEL` (default `qwen3:32b`), `WHISPER_BASE_URL` (default `http://host.containers.internal:8081`), `WHISPER_TIMEOUT` (default `PT10M`), `WORK_DIR`, `MAX_VIDEO_DURATION` (default `PT3H`), `JOB_RETENTION` (default `PT1H`), `MAX_DOWNLOAD_SIZE` (default `2GB`: binary units, `1048576B` for exact bytes, a plain number is bytes, must be positive; the largest source yt-dlp may download, unrelated to Telegram's 50 MB upload limit), `DOWNLOAD_TIMEOUT` (default `PT30M`; bounds the single yt-dlp run, extraction and download together), `FFMPEG_TIMEOUT` (default `PT30M`), `ACCESS_REQUEST_COOLDOWN` (default `PT24H`), `DEFERRED_RETRY_INTERVAL` (default `PT2H`), `DEFERRED_MAX_ATTEMPTS` (default `12`). They are read from the environment only and never committed.
 
 ## Project Structure
 ```
@@ -174,7 +174,7 @@ While work is running, one status message is edited with the current stage (queu
   - Check the sender's user id against the allowlist for both messages and button taps before doing any work, and check that a job's button is tapped by the job's owner.
   - Accept `/allow`, `/deny`, `/users`, and the Approve and Deny buttons only from the owner.
   - Validate and sanitize URLs before passing them to `yt-dlp`. Pass process arguments as a list, never through a shell string.
-  - Enforce the max video duration (3 hours) before downloading, using yt-dlp metadata.
+  - One yt-dlp run per job gives the metadata and the audio. Enforce the max video duration (3 hours) before any media is downloaded (a yt-dlp match filter; the run prints the metadata first). Limit the source to `MAX_DOWNLOAD_SIZE`: a known larger size is refused by yt-dlp, and a download of unknown size is stopped and its files removed as soon as the bytes on disk pass the limit (checked every 250 ms), with "The video file is larger than 2 GB." and no retry.
   - Delete a job's working directory once both the audio and the transcript have been delivered, on failure, and 1 hour after the summary was sent. Clean up expired directories on startup.
   - HTML-escape all dynamic text in Telegram messages.
   - Run `./mvnw clean verify` before committing. Unit tests, the JaCoCo gate (at least 90% lines and 90% branches), Spotless, SpotBugs, and PMD must all pass.
