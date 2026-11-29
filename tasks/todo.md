@@ -435,15 +435,18 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: T12, T13, T14
   - Files: `bot/DeliveryCallbackHandler.java`, `job/DeliveryService.java`, `job/JobStore.java` (restart recovery), `config/*`, unit tests, `src/features`, `src/it`
 
-- [ ] **TD17 [debt]: One yt-dlp call with a file size limit** (M)
+- [~] **TD17 [debt]: One yt-dlp call with a file size limit** (M)
   - Why: review 2026-11-26, findings 8, 9. yt-dlp runs twice per job (metadata, then download), and nothing limits the download size, so a source with no audio-only format can fill the disk.
+  - Type: product task (owner, 2026-11-29): full team.
   - Acceptance:
     - One yt-dlp run per job: the 3-hour limit is still enforced before anything is downloaded (for example `--match-filter`), and the metadata comes from the same run.
     - Downloads are limited by a configurable size (`MAX_DOWNLOAD_SIZE`, default 2 GB); a bigger source fails with a clear message and its files are removed.
+    - The message names the limit, like the duration one: "The video file is larger than 2 GB." No retry button, no deferred retry.
+    - When the size is not known before the download (for example HLS), the download is stopped as soon as it passes the limit, with the same message and cleanup.
     - All existing failure messages (private, too long, unsupported) stay.
   - Verify: `./mvnw verify` (fake `ProcessRunner` checks the single call and its arguments; functional test for the size limit).
   - Depends on: T8, TD5, TD7
-  - Files: `media/YtDlpClient.java`, `job/PipelineService.java`, `config/*`, `docs/host-setup.md`, tests
+  - Files: `media/YtDlpClient.java`, `job/PipelineService.java`, `job/JobFailure.java`, `config/*`, `SPEC.md` (env var list), `docs/host-setup.md`, `.env.example`, tests, `src/features`
 
 - [ ] **TD18 [debt]: Chunks straight from the source in one ffmpeg run** (S)
   - Why: review 2026-11-26, finding 10. The source becomes one full WAV, which is then copied into chunks: about 690 MB of extra disk for a 3-hour video.
@@ -461,13 +464,15 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
 
 - [ ] **TD20 [debt]: Find and fix flaky tests** (S)
   - Why: in TD13 the first mutation run stopped on "1 tests did not pass without mutation" (PIT did not name the test; `JobQueueTest` printed a "boom" stack trace). In T19 the T9 scenario "Each attempt receives a fresh answer wait" timed out once while two Maven runs overlapped, and passed alone.
+    In TD16 the full `./mvnw verify` failed once on `OllamaLlmClientTest.aStallAfterTheHeadersAndPartialBodyTimesOut` (expected TIMEOUT, got OTHER after 2.54 s: the 500 ms read timeout did not fire before the stub server closed the socket at 2.5 s); it passed 8 runs alone and the next full verify.
   - Acceptance:
     - The test that failed PIT's baseline is identified (repeated `./mvnw verify -Pmutation -Dno-it` and repeated unit runs) and fixed, or shown to be caused by parallel runs.
+    - `aStallAfterTheHeadersAndPartialBodyTimesOut` passes under CPU load: the cause is found (client read timeout vs. the stub's 2.5 s close) and either the client or the test is fixed, so that a timeout firing late still classifies as TIMEOUT or the stub holds the socket open until the client gives up.
     - Time-based waits in functional tests that fail under CPU load are made independent of machine speed, or the cause is recorded in `docs/decisions.md`.
     - Five mutation runs and three full `./mvnw verify` runs in a row pass.
   - Verify: the runs above, recorded in `tasks/TD20/evidence.md`.
   - Depends on: TD2, TD6, T19
-  - Files: `src/test`, `src/it` (Tester), `pom.xml` if needed
+  - Files: `src/test`, `src/it` (Tester), `pom.xml` if needed, `summary/OllamaLlmClient.java` if the cause is in the client
 
 - [x] **TD21 [debt]: Idle timeout for half-closed proxy tunnels** (S)
   - Why: TD14 dev review round 1 (reviewer-claude, suggestion). After the client half-closes, `EgressProxy` waits for the upstream with no bound, so an idle upstream (keep-alive, a stalled CDN) holds the tunnel and one of the 64 connection slots until the yt-dlp run ends; many such tunnels in one run could turn later requests into 503.
