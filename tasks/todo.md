@@ -448,7 +448,7 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: T8, TD5, TD7
   - Files: `media/YtDlpClient.java`, `job/PipelineService.java`, `job/JobFailure.java`, `config/*`, `SPEC.md` (env var list), `docs/host-setup.md`, `.env.example`, tests, `src/features`
 
-- [~] **TD18 [debt]: Chunks straight from the source in one ffmpeg run** (S)
+- [x] **TD18 [debt]: Chunks straight from the source in one ffmpeg run** (S)
   - Why: review 2026-11-26, finding 10. The source becomes one full WAV, which is then copied into chunks: about 690 MB of extra disk for a 3-hour video.
   - Type: technical task (owner, 2026-11-29): Architect, Analyst (updates the existing scenarios that check `audio.wav`), Developer, Tester (updates their steps in `src/it`), both reviewers. No new scenarios.
   - Acceptance:
