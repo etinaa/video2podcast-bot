@@ -29,6 +29,7 @@ import java.time.Clock;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.util.unit.DataSize;
 
 class PipelineConfigTest {
 
@@ -41,8 +42,8 @@ class PipelineConfigTest {
         new AppProperties.Jobs(
             Path.of("w"),
             Duration.ofHours(3),
+            DataSize.ofGigabytes(2),
             Duration.ofHours(1),
-            Duration.ofMinutes(1),
             Duration.ofMinutes(30),
             Duration.ofMinutes(30),
             Duration.ofMinutes(1)),

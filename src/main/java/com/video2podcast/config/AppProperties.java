@@ -3,6 +3,7 @@ package com.video2podcast.config;
 import java.nio.file.Path;
 import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.util.unit.DataSize;
 
 @ConfigurationProperties(prefix = "app")
 public record AppProperties(
@@ -31,14 +32,25 @@ public record AppProperties(
   /** {@code timeout} is how long one service check may take, at startup and before each job. */
   public record Health(Duration timeout) {}
 
+  /**
+   * {@code maxDownloadSize} is the largest source yt-dlp may write (binary units); {@code
+   * downloadTimeout} bounds the one yt-dlp run, extraction and download together.
+   */
   public record Jobs(
       Path workDir,
       Duration maxVideoDuration,
+      DataSize maxDownloadSize,
       Duration retention,
-      Duration metadataTimeout,
       Duration downloadTimeout,
       Duration ffmpegTimeout,
-      Duration sweepInterval) {}
+      Duration sweepInterval) {
+
+    public Jobs {
+      if (maxDownloadSize == null || maxDownloadSize.toBytes() <= 0) {
+        throw new IllegalArgumentException("MAX_DOWNLOAD_SIZE must be a positive size");
+      }
+    }
+  }
 
   /**
    * {@code retryInterval} is the wait between two passes over the parked links (and before the

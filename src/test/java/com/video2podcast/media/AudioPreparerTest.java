@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.util.unit.DataSize;
 
 class AudioPreparerTest {
 
@@ -27,8 +28,8 @@ class AudioPreparerTest {
       new AppProperties.Jobs(
           Path.of("w"),
           Duration.ofHours(3),
+          DataSize.ofGigabytes(2),
           Duration.ofHours(1),
-          Duration.ofMinutes(1),
           Duration.ofMinutes(30),
           Duration.ofMinutes(20),
           Duration.ofMinutes(1));

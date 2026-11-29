@@ -1,6 +1,7 @@
 package com.video2podcast.job;
 
 import com.video2podcast.config.AppProperties;
+import com.video2podcast.media.DownloadedMedia;
 import com.video2podcast.media.FfmpegRunner;
 import com.video2podcast.media.VideoMetadata;
 import com.video2podcast.media.YtDlpClient;
@@ -92,8 +93,9 @@ public class PipelineService {
       throw JobFailure.of(JobFailure.Kind.FAILED, e);
     }
     progress.downloading();
-    VideoMetadata meta = ytDlp.fetchMetadata(request.url());
-    Path source = ytDlp.downloadAudio(request.url(), dir);
+    DownloadedMedia media = ytDlp.download(request.url(), dir);
+    VideoMetadata meta = media.metadata();
+    Path source = media.source();
     Path wav = ffmpeg.toWav(source, dir);
     List<Path> chunks = ffmpeg.split(wav, dir);
     Transcription transcribed = transcription.transcribe(dir, chunks, progress::transcribing);

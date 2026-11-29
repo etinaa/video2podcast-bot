@@ -128,4 +128,24 @@ class JobFailureTest {
     assertThat(JobFailure.of(JobFailure.Kind.UNSUPPORTED_LANGUAGE).getMessage())
         .isEqualTo("Only English and Russian videos are supported.");
   }
+
+  @Test
+  void tooLargeNamesTheLimitInItsLargestExactUnit() {
+    String[][] cases = {
+      {"2GB", "2 GB"},
+      {"1MB", "1 MB"},
+      {"1536MB", "1536 MB"},
+      {"1048576B", "1 MB"},
+      {"2KB", "2 KB"},
+      {"1000B", "1000 bytes"},
+      {"1023KB", "1023 KB"},
+    };
+    for (String[] c : cases) {
+      JobFailure failure = JobFailure.tooLarge(org.springframework.util.unit.DataSize.parse(c[0]));
+      assertThat(failure.kind()).isEqualTo(JobFailure.Kind.TOO_LARGE);
+      assertThat(failure).hasMessage("The video file is larger than " + c[1] + ".");
+      assertThat(failure.isServiceOutage()).isFalse();
+    }
+    assertThat(JobFailure.of(JobFailure.Kind.TOO_LARGE)).hasMessage("The video file is too large.");
+  }
 }

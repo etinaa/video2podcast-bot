@@ -9,6 +9,7 @@ import java.time.Duration;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.util.unit.DataSize;
 
 @SpringBootTest(properties = {"app.telegram.bot-token=test-token", "app.telegram.admin-user-id=42"})
 class AppPropertiesTest {
@@ -36,7 +37,7 @@ class AppPropertiesTest {
     assertThat(props.jobs().workDir()).isEqualTo(Path.of("/work"));
     assertThat(props.jobs().maxVideoDuration()).isEqualTo(Duration.ofHours(3));
     assertThat(props.jobs().retention()).isEqualTo(Duration.ofHours(1));
-    assertThat(props.jobs().metadataTimeout()).isEqualTo(Duration.ofMinutes(1));
+    assertThat(props.jobs().maxDownloadSize()).isEqualTo(DataSize.ofGigabytes(2));
     assertThat(props.jobs().downloadTimeout()).isEqualTo(Duration.ofMinutes(30));
     assertThat(props.jobs().ffmpegTimeout()).isEqualTo(Duration.ofMinutes(30));
   }
@@ -64,5 +65,22 @@ class AppPropertiesTest {
   void accessServiceKnowsTheConfiguredOwner() {
     assertThat(accessService.isOwner(42L)).isTrue();
     assertThat(accessService.isAllowed(43L)).isFalse();
+  }
+
+  @Test
+  void aNonPositiveDownloadSizeIsRefused() {
+    for (DataSize size : new DataSize[] {null, DataSize.ofBytes(0), DataSize.ofBytes(-1)}) {
+      assertThatThrownBy(() ->
+              new AppProperties.Jobs(
+                  Path.of("w"),
+                  Duration.ofHours(3),
+                  size,
+                  Duration.ofHours(1),
+                  Duration.ofMinutes(30),
+                  Duration.ofMinutes(30),
+                  Duration.ofMinutes(1)))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("MAX_DOWNLOAD_SIZE must be a positive size");
+    }
   }
 }

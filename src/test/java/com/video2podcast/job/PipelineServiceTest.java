@@ -12,6 +12,7 @@ import static org.mockito.Mockito.when;
 
 import com.video2podcast.bot.TelegramGatewayException;
 import com.video2podcast.config.AppProperties;
+import com.video2podcast.media.DownloadedMedia;
 import com.video2podcast.media.FfmpegRunner;
 import com.video2podcast.media.VideoMetadata;
 import com.video2podcast.media.YtDlpClient;
@@ -31,6 +32,7 @@ import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.util.unit.DataSize;
 
 class PipelineServiceTest {
 
@@ -42,8 +44,8 @@ class PipelineServiceTest {
       new AppProperties.Jobs(
           Path.of("w"),
           Duration.ofHours(3),
+          DataSize.ofGigabytes(2),
           RETENTION,
-          Duration.ofMinutes(1),
           Duration.ofMinutes(30),
           Duration.ofMinutes(20),
           Duration.ofMinutes(1));
@@ -118,12 +120,11 @@ class PipelineServiceTest {
     Path wav = dir.resolve("audio.wav");
     List<Path> chunks =
         List.of(dir.resolve("chunks/chunk-000.wav"), dir.resolve("chunks/chunk-001.wav"));
-    when(ytDlp.fetchMetadata(URL)).thenReturn(new VideoMetadata("A talk", Duration.ofSeconds(300)));
-    when(ytDlp.downloadAudio(URL, dir))
+    when(ytDlp.download(URL, dir))
         .thenAnswer(call -> {
           events.add("download");
           Files.writeString(source, "audio");
-          return source;
+          return new DownloadedMedia(new VideoMetadata("A talk", Duration.ofSeconds(300)), source);
         });
     when(ffmpeg.toWav(source, dir)).thenReturn(wav);
     when(ffmpeg.split(wav, dir)).thenReturn(chunks);
@@ -214,10 +215,10 @@ class PipelineServiceTest {
     doAnswer(
             call -> {
               Files.writeString(mp4, "video");
-              return mp4;
+              return new DownloadedMedia(new VideoMetadata("A talk", Duration.ofSeconds(300)), mp4);
             })
         .when(ytDlp)
-        .downloadAudio(URL, dir);
+        .download(URL, dir);
     when(ffmpeg.toWav(mp4, dir)).thenReturn(dir.resolve("audio.wav"));
 
     pipeline.run(REQUEST, progress);
@@ -229,7 +230,7 @@ class PipelineServiceTest {
   @Test
   void aJobFailureIsRethrownUnchangedAndTheDirectoryIsDeleted() {
     JobFailure failure = JobFailure.of(JobFailure.Kind.PRIVATE);
-    when(ytDlp.fetchMetadata(URL)).thenThrow(failure);
+    org.mockito.Mockito.doThrow(failure).when(ytDlp).download(URL, dir);
 
     assertThatThrownBy(() -> pipeline.run(REQUEST, progress)).isSameAs(failure);
 
@@ -292,7 +293,7 @@ class PipelineServiceTest {
             failure -> assertThat(failure.kind()).isEqualTo(JobFailure.Kind.FAILED));
 
     assertThat(events).isEmpty();
-    verify(ytDlp, never()).fetchMetadata(any());
+    verify(ytDlp, never()).download(any(), any());
   }
 
   @Test
@@ -375,7 +376,7 @@ class PipelineServiceTest {
   @Test
   void aDeletionErrorDoesNotReplaceTheOriginalFailure() {
     JobFailure failure = JobFailure.of(JobFailure.Kind.TIMEOUT);
-    when(ytDlp.fetchMetadata(URL)).thenThrow(failure);
+    org.mockito.Mockito.doThrow(failure).when(ytDlp).download(URL, dir);
     JobStore stubborn = mock(JobStore.class);
     when(stubborn.directory(JOB_ID)).thenReturn(dir);
     doAnswer(
@@ -402,8 +403,7 @@ class PipelineServiceTest {
 
     assertThat(events).isEmpty();
     assertThat(dir).doesNotExist();
-    verify(ytDlp, never()).fetchMetadata(any());
-    verify(ytDlp, never()).downloadAudio(any(), any());
+    verify(ytDlp, never()).download(any(), any());
   }
 
   @Test

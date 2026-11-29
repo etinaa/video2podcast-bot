@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.util.unit.DataSize;
 
 class MediaConfigTest {
 
@@ -25,8 +26,8 @@ class MediaConfigTest {
         new AppProperties.Jobs(
             Path.of("w"),
             Duration.ofHours(3),
+            DataSize.ofGigabytes(2),
             Duration.ofHours(1),
-            Duration.ofMinutes(1),
             Duration.ofMinutes(30),
             Duration.ofMinutes(30),
             Duration.ofMinutes(1)),
@@ -54,7 +55,7 @@ class MediaConfigTest {
 
   @Test
   void aSuppliedProcessRunnerReplacesTheRealOne() {
-    ProcessRunner fake = (args, timeout) -> new ProcessResult(0, "", "");
+    ProcessRunner fake = (args, timeout, watchdog) -> new ProcessResult(0, "", "");
     new ApplicationContextRunner()
         .withBean(AppProperties.class, MediaConfigTest::props)
         .withBean(ProcessRunner.class, () -> fake)

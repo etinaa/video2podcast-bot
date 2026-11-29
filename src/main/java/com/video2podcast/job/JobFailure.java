@@ -1,6 +1,7 @@
 package com.video2podcast.job;
 
 import java.time.Duration;
+import org.springframework.util.unit.DataSize;
 
 /**
  * A job failed in a way the user may be told about. The message is one of a few fixed English
@@ -20,7 +21,8 @@ public class JobFailure extends RuntimeException {
     NO_SPEECH,
     SERVICE_UNREACHABLE,
     SUMMARY_UNREACHABLE,
-    UNSUPPORTED_LANGUAGE
+    UNSUPPORTED_LANGUAGE,
+    TOO_LARGE
   }
 
   private final Kind kind;
@@ -82,6 +84,11 @@ public class JobFailure extends RuntimeException {
     return new JobFailure(Kind.TOO_LONG, "The video is longer than " + formatLimit(limit) + ".");
   }
 
+  public static JobFailure tooLarge(DataSize limit) {
+    return new JobFailure(
+        Kind.TOO_LARGE, "The video file is larger than " + formatSize(limit) + ".");
+  }
+
   /**
    * The refusal of a video in another language. {@code code} comes from Whisper's language list
    * (letters only, or "unknown").
@@ -113,7 +120,23 @@ public class JobFailure extends RuntimeException {
       case SERVICE_UNREACHABLE -> "The transcription server is unreachable.";
       case SUMMARY_UNREACHABLE -> "The summary server is unreachable.";
       case UNSUPPORTED_LANGUAGE -> "Only English and Russian videos are supported.";
+      case TOO_LARGE -> "The video file is too large.";
     };
+  }
+
+  /** The largest of GB, MB and KB that divides the size exactly, else bytes. */
+  private static String formatSize(DataSize limit) {
+    long bytes = limit.toBytes();
+    if (bytes > 0 && bytes % DataSize.ofGigabytes(1).toBytes() == 0) {
+      return bytes / DataSize.ofGigabytes(1).toBytes() + " GB";
+    }
+    if (bytes > 0 && bytes % DataSize.ofMegabytes(1).toBytes() == 0) {
+      return bytes / DataSize.ofMegabytes(1).toBytes() + " MB";
+    }
+    if (bytes > 0 && bytes % DataSize.ofKilobytes(1).toBytes() == 0) {
+      return bytes / DataSize.ofKilobytes(1).toBytes() + " KB";
+    }
+    return bytes + " bytes";
   }
 
   private static String formatLimit(Duration limit) {

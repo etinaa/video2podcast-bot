@@ -6,6 +6,7 @@ import com.video2podcast.job.JobFailure;
 import com.video2podcast.storage.Json;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -15,10 +16,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Asks yt-dlp for a video's metadata and downloads its audio. */
+/** Downloads a video's audio and reads its metadata in one yt-dlp run. */
 public class YtDlpClient {
 
   private static final Logger LOG = LoggerFactory.getLogger(YtDlpClient.class);
@@ -30,6 +34,20 @@ public class YtDlpClient {
    * single video (also not on {@code watch?v=..&list=..} with {@code --no-playlist}).
    */
   private static final String PRINT_FIELDS = "%(.{title,duration,is_live,_type,playlist_index})j";
+
+  /** Starts the one stdout line with the metadata; yt-dlp's other lines are ignored. */
+  private static final String META_TAG = "v2p-meta ";
+
+  /**
+   * Printed once for a collection and never for a single video. The filter skips a playlist entry
+   * before the metadata line, so this line is the evidence that the link is a collection.
+   */
+  private static final String PLAYLIST_TAG = "v2p-playlist ";
+
+  /** What yt-dlp prints on stdout, without quiet mode, when a known size is above the limit. */
+  private static final Pattern SIZE_REFUSAL =
+      Pattern.compile(
+          "\\[download] File is larger than max-filesize \\((\\d+) bytes > \\d+ bytes\\)\\. Aborting\\.");
 
   private static final Set<String> COLLECTIONS = Set.of("playlist", "multi_video");
 
@@ -57,81 +75,129 @@ public class YtDlpClient {
   }
 
   /**
-   * @throws JobFailure UNSUPPORTED (bad URL, live or no duration), TOO_LONG, PRIVATE, FAILED,
-   *     TIMEOUT
-   */
-  public VideoMetadata fetchMetadata(String url) {
-    validator.validateResolved(url);
-    ProcessResult result =
-        runProxied(
-            List.of(
-                "yt-dlp",
-                "--no-playlist",
-                "--playlist-items",
-                "1",
-                "--no-warnings",
-                "--skip-download",
-                "--print",
-                PRINT_FIELDS),
-            url,
-            jobs.metadataTimeout(),
-            null);
-    requireSuccess(result, url);
-    return parse(result.stdout());
-  }
-
-  /**
-   * Downloads into {@code jobDir} as {@code source.<ext>} and returns that file.
+   * One yt-dlp run: it prints the metadata, skips a video that fails the duration filter, refuses a
+   * known size above the limit and otherwise downloads into {@code jobDir} as {@code source.<ext>}
+   * while a watchdog bounds the bytes on disk. The files of a failed run are removed.
    *
-   * @throws JobFailure as for {@link #fetchMetadata}
+   * @throws JobFailure UNSUPPORTED (bad URL, collection, live, no duration, blocked), TOO_LONG,
+   *     TOO_LARGE, PRIVATE, FAILED, TIMEOUT
    */
-  public Path downloadAudio(String url, Path jobDir) {
+  public DownloadedMedia download(String url, Path jobDir) {
     validator.validateResolved(url);
     if (!Files.isDirectory(jobDir)) {
       throw JobFailure.of(JobFailure.Kind.FAILED);
     }
-    for (Path stale : sourceFiles(jobDir, true)) {
-      try {
-        Files.deleteIfExists(stale);
-      } catch (IOException e) {
-        throw JobFailure.of(JobFailure.Kind.FAILED, e);
-      }
+    removeSources(jobDir);
+    try {
+      return runOnce(url, jobDir);
+    } catch (JobFailure failure) {
+      removeSources(jobDir);
+      throw failure;
     }
+  }
+
+  private DownloadedMedia runOnce(String url, Path jobDir) {
+    long limit = jobs.maxDownloadSize().toBytes();
     // yt-dlp reads % in -o as a template marker, and the work directory is configurable.
     String template = jobDir.toString().replace("%", "%%") + "/source.%(ext)s";
-    ProcessResult result =
-        runProxied(
-            List.of(
-                "yt-dlp",
-                "--no-playlist",
-                "--playlist-items",
-                "1",
-                "--no-warnings",
-                "-f",
-                FORMAT,
-                "--match-filter",
-                "!is_live",
-                "-o",
-                template),
-            url,
-            jobs.downloadTimeout(),
-            jobDir);
-    requireSuccess(result, url);
-    List<Path> sources = sourceFiles(jobDir, false);
-    if (sources.size() != 1) {
+    List<String> options =
+        List.of(
+            "yt-dlp",
+            "--no-playlist",
+            "--playlist-items",
+            "1",
+            "--no-warnings",
+            "--no-simulate",
+            "--no-quiet",
+            "--no-progress",
+            "--print",
+            "pre_process:" + META_TAG + PRINT_FIELDS,
+            "--print",
+            "playlist:" + PLAYLIST_TAG + "%(.{_type})j",
+            "-f",
+            FORMAT,
+            "--match-filters",
+            "!is_live & duration>0 & duration<="
+                + jobs.maxVideoDuration().toSeconds()
+                + " & !playlist_index",
+            "--max-filesize",
+            Long.toString(limit),
+            "-o",
+            template);
+    ProcessResult result = runProxied(options, url, jobDir, () -> watch(jobDir, limit));
+    if (lines(result.stdout()).stream().anyMatch(line -> line.startsWith(PLAYLIST_TAG))) {
+      throw JobFailure.of(JobFailure.Kind.UNSUPPORTED);
+    }
+    VideoMetadata metadata = metadataOf(result, url);
+    if (result.exitCode() != 0) {
+      requireSuccess(result, url);
+    }
+    List<Path> completed = sourceFiles(jobDir, false);
+    Path source = completed.size() == 1 ? completed.get(0) : null;
+    if (source != null && sizeOf(source) == 0) {
+      source = null;
+    }
+    if (source == null) {
+      if (completed.isEmpty() && refusedAsTooLarge(result.stdout(), limit)) {
+        throw JobFailure.tooLarge(jobs.maxDownloadSize());
+      }
       throw JobFailure.of(JobFailure.Kind.FAILED);
     }
-    return sources.get(0);
+    if (sizeOf(source) > limit) {
+      throw JobFailure.tooLarge(jobs.maxDownloadSize());
+    }
+    return new DownloadedMedia(metadata, source);
+  }
+
+  /** The failure to stop the run with once the files of the download are over the limit. */
+  private JobFailure watch(Path jobDir, long limit) {
+    long total = 0;
+    for (Path file : sourceFiles(jobDir, true)) {
+      total += sizeOf(file);
+    }
+    return total > limit ? JobFailure.tooLarge(jobs.maxDownloadSize()) : null;
+  }
+
+  private static long sizeOf(Path file) {
+    try {
+      return Files.size(file);
+    } catch (IOException e) {
+      return 0;
+    }
+  }
+
+  private static boolean refusedAsTooLarge(String stdout, long limit) {
+    for (String line : lines(stdout)) {
+      Matcher match = SIZE_REFUSAL.matcher(line);
+      if (match.matches()
+          && new BigInteger(match.group(1)).compareTo(BigInteger.valueOf(limit)) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static List<String> lines(String text) {
+    return text == null ? List.of() : text.lines().toList();
+  }
+
+  private static void removeSources(Path jobDir) {
+    try {
+      for (Path file : sourceFiles(jobDir, true)) {
+        Files.deleteIfExists(file);
+      }
+    } catch (IOException | JobFailure e) {
+      LOG.warn("Could not remove the files of a download", e);
+    }
   }
 
   /**
    * Runs yt-dlp with every connection going through the egress proxy. A block recorded by the proxy
-   * wins over the exit code and over a runner failure: the call ends with {@code UNSUPPORTED} and
-   * the downloaded files (when {@code jobDir} is given) are removed. Without a running proxy yt-dlp
-   * is never started.
+   * wins over the exit code, a runner failure and the watchdog: the call ends with {@code
+   * UNSUPPORTED}. Without a running proxy yt-dlp is never started.
    */
   private ProcessResult runProxied(
-      List<String> options, String url, Duration timeout, Path jobDir) {
+      List<String> options, String url, Path jobDir, Supplier<JobFailure> watchdog) {
     EgressProxy.Lease lease;
     try {
       lease = proxy.open();
@@ -144,7 +210,7 @@ public class YtDlpClient {
       args.addAll(List.of("--proxy", lease.proxyUrl(), "--", url));
       ProcessResult result;
       try {
-        result = runner.run(args, timeout);
+        result = runner.run(args, jobs.downloadTimeout(), watchdog);
       } catch (JobFailure failure) {
         if (lease.blocked()) {
           throw blocked(jobDir, failure);
@@ -159,18 +225,23 @@ public class YtDlpClient {
   }
 
   private static JobFailure blocked(Path jobDir, JobFailure cause) {
-    if (jobDir != null) {
-      try {
-        for (Path file : sourceFiles(jobDir, true)) {
-          Files.deleteIfExists(file);
-        }
-      } catch (IOException | JobFailure e) {
-        LOG.warn("Could not remove the files of a blocked download", e);
-      }
-    }
+    removeSources(jobDir);
     return cause == null
         ? JobFailure.of(JobFailure.Kind.UNSUPPORTED)
         : JobFailure.of(JobFailure.Kind.UNSUPPORTED, cause);
+  }
+
+  /** The metadata the run printed; without it a failed run is classified from stderr. */
+  private VideoMetadata metadataOf(ProcessResult result, String url) {
+    for (String line : lines(result.stdout())) {
+      if (line.startsWith(META_TAG)) {
+        return parse(line.substring(META_TAG.length()));
+      }
+    }
+    if (result.exitCode() != 0) {
+      requireSuccess(result, url);
+    }
+    throw JobFailure.of(JobFailure.Kind.FAILED);
   }
 
   private void requireSuccess(ProcessResult result, String url) {

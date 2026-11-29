@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.util.unit.DataSize;
 
 class FfmpegRunnerTest {
 
@@ -24,8 +25,8 @@ class FfmpegRunnerTest {
       new AppProperties.Jobs(
           Path.of("w"),
           Duration.ofHours(3),
+          DataSize.ofGigabytes(2),
           Duration.ofHours(1),
-          Duration.ofMinutes(1),
           Duration.ofMinutes(30),
           Duration.ofMinutes(20),
           Duration.ofMinutes(1));

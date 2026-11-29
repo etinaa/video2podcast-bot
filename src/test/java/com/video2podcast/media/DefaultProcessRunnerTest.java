@@ -272,4 +272,71 @@ class DefaultProcessRunnerTest {
   private static void release(ListAppender<ILoggingEvent> appender) {
     ((Logger) LoggerFactory.getLogger(DefaultProcessRunner.class)).detachAppender(appender);
   }
+
+  @Test
+  void aWatchdogFailureKillsTheProcessAndIsThrown() {
+    long start = System.nanoTime();
+    JobFailure stop = JobFailure.tooLarge(org.springframework.util.unit.DataSize.ofMegabytes(1));
+    java.util.concurrent.atomic.AtomicInteger calls =
+        new java.util.concurrent.atomic.AtomicInteger();
+
+    assertThatThrownBy(() ->
+            runner.run(
+                sh("sleep 30"),
+                Duration.ofSeconds(60),
+                () -> calls.incrementAndGet() >= 2 ? stop : null))
+        .isSameAs(stop);
+
+    assertThat(calls).hasValue(2);
+    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(10));
+  }
+
+  @Test
+  void aWatchdogThatThrowsStopsTheRunAsFailed() {
+    assertThatThrownBy(() ->
+            runner.run(
+                sh("sleep 30"),
+                Duration.ofSeconds(60),
+                () -> {
+                  throw new IllegalStateException("broken");
+                }))
+        .isInstanceOfSatisfying(JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.FAILED));
+  }
+
+  @Test
+  void theWatchdogIsNotAskedAfterTheProcessEnded() {
+    java.util.concurrent.atomic.AtomicInteger calls =
+        new java.util.concurrent.atomic.AtomicInteger();
+
+    ProcessResult result =
+        runner.run(
+            sh("echo done"),
+            Duration.ofSeconds(10),
+            () -> {
+              calls.incrementAndGet();
+              return null;
+            });
+
+    assertThat(result.stdout()).isEqualTo("done\n");
+    assertThat(calls).hasValueLessThanOrEqualTo(1);
+  }
+
+  @Test
+  void aSlowProcessIsWatchedAboutEveryQuarterSecondAndStillTimesOut() {
+    java.util.concurrent.atomic.AtomicInteger calls =
+        new java.util.concurrent.atomic.AtomicInteger();
+
+    assertThatThrownBy(() ->
+            runner.run(
+                sh("sleep 30"),
+                Duration.ofSeconds(1),
+                () -> {
+                  calls.incrementAndGet();
+                  return null;
+                }))
+        .isInstanceOfSatisfying(
+            JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.TIMEOUT));
+
+    assertThat(calls.get()).isBetween(2, 5);
+  }
 }

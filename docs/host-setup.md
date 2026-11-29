@@ -142,6 +142,12 @@ The queue is the file `deferred-jobs.json` in the directory of `ACCESS_FILE` (th
 
 Every `yt-dlp` run of the bot goes through a small HTTP proxy inside the bot (`127.0.0.1`, random port, a new token for each run; see D19 in `docs/decisions.md`). The proxy looks the host name up itself, refuses the connection when **any** answer is in a non-public range, and connects only to the address it checked. A refused connection ends the job with "This link is not a supported video." The proxy needs no setting and no published port.
 
+### Download size and timeout (TD17)
+
+Each job runs `yt-dlp` once; it prints the metadata, refuses a video over `MAX_VIDEO_DURATION` before downloading, and downloads the audio. `DOWNLOAD_TIMEOUT` (default `PT30M`) covers that whole run. `METADATA_TIMEOUT` no longer exists; a leftover value in `.env` is ignored.
+
+`MAX_DOWNLOAD_SIZE` (default `2GB`, binary units: `500MB`, `1048576B`; a plain number is bytes; zero or negative stops the bot at start) limits the downloaded source. A source of known size above it is refused before download. When the size is not known (HLS, chunked HTTP) the bot checks the size of the files in the job directory every 250 ms and kills `yt-dlp` once they pass the limit, so the disk can grow a little beyond the limit before the stop. Either way the user gets "The video file is larger than 2 GB." (the limit as configured), the job directory is removed, and there is no retry button or deferred retry. The limit is not Telegram's 50 MB upload limit: a larger source is still compressed for upload.
+
 Blocked IPv4 ranges: `0.0.0.0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168/16`, `198.18/15`, `198.51.100/24`, `203.0.113/24`, `224/4`, `240/4`. IPv6 passes only inside `2000::/3`, minus `2001::/23`, `2001:db8::/32`, `3fff::/20` and `2002::/16`. IPv4-mapped IPv6 addresses count as their IPv4 address.
 
 Things to know on the host:

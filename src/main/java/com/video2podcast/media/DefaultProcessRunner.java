@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -25,6 +26,7 @@ public class DefaultProcessRunner implements ProcessRunner {
 
   static final int MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
   private static final Duration CLEANUP_BUDGET = Duration.ofSeconds(5);
+  private static final long POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
   private static final long GRACE_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
 
   /** Collects up to {@link #MAX_OUTPUT_BYTES} and keeps reading (and dropping) the rest. */
@@ -126,7 +128,7 @@ public class DefaultProcessRunner implements ProcessRunner {
   }
 
   @Override
-  public ProcessResult run(List<String> args, Duration timeout) {
+  public ProcessResult run(List<String> args, Duration timeout, Supplier<JobFailure> watchdog) {
     if (timeout == null || timeout.isZero() || timeout.isNegative()) {
       throw new IllegalArgumentException("timeout must be positive");
     }
@@ -138,10 +140,7 @@ public class DefaultProcessRunner implements ProcessRunner {
       outThread.start();
       errThread.start();
       try {
-        if (!child.waitFor(timeout.toNanos())) {
-          killAndCleanUp(child, outThread, errThread);
-          throw JobFailure.of(JobFailure.Kind.TIMEOUT);
-        }
+        awaitExit(child, timeout, watchdog, outThread, errThread);
         long deadline = System.nanoTime() + CLEANUP_BUDGET.toNanos();
         join(outThread, deadline);
         join(errThread, deadline);
@@ -157,6 +156,43 @@ public class DefaultProcessRunner implements ProcessRunner {
         child.killTree();
         throw JobFailure.of(JobFailure.Kind.FAILED, e);
       }
+    }
+  }
+
+  /** Waits for the exit in slices, asking the watchdog between them; kills the tree on a stop. */
+  private static void awaitExit(
+      Child child,
+      Duration timeout,
+      Supplier<JobFailure> watchdog,
+      Thread outThread,
+      Thread errThread)
+      throws InterruptedException {
+    long end = System.nanoTime() + timeout.toNanos();
+    boolean exited = false;
+    while (!exited) {
+      long left = end - System.nanoTime();
+      if (left <= 0) {
+        killAndCleanUp(child, outThread, errThread);
+        throw JobFailure.of(JobFailure.Kind.TIMEOUT);
+      }
+      exited = child.waitFor(Math.min(left, POLL_NANOS));
+      if (!exited) {
+        JobFailure stop = ask(watchdog);
+        if (stop != null) {
+          killAndCleanUp(child, outThread, errThread);
+          throw stop;
+        }
+      }
+    }
+  }
+
+  // A broken watchdog must stop the run, not leave a download unbounded.
+  @SuppressWarnings("PMD.AvoidCatchingGenericException")
+  private static JobFailure ask(Supplier<JobFailure> watchdog) {
+    try {
+      return watchdog.get();
+    } catch (RuntimeException e) {
+      return JobFailure.of(JobFailure.Kind.FAILED, e);
     }
   }
 

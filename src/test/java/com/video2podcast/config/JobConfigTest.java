@@ -29,6 +29,7 @@ import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.util.unit.DataSize;
 
 class JobConfigTest {
 
@@ -43,8 +44,8 @@ class JobConfigTest {
         new AppProperties.Jobs(
             dir,
             Duration.ofHours(3),
+            DataSize.ofGigabytes(2),
             Duration.ofHours(1),
-            Duration.ofMinutes(1),
             Duration.ofMinutes(30),
             Duration.ofMinutes(30),
             Duration.ofMinutes(1)),
