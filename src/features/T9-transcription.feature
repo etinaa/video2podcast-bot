@@ -75,7 +75,7 @@ Feature: Transcribe a video link into a plain-text transcript
       Café part. Second part — it's ready!
       """
 
-  @R2 @R8
+  @R2 @R8 @TD18
   Scenario: Do not publish or clean up while a later answer is pending
     Given WireMock serves an ffmpeg-generated 650 second m4a recording at "http://videos.example/video"
     And the Whisper mock returns JSON {"text":"First","language":"english"} for "chunk-000.wav"
@@ -83,7 +83,7 @@ Feature: Transcribe a video link into a plain-text transcript
     When the user sends "http://videos.example/video" in a private chat
     And the Whisper mock has received "chunk-001.wav" and holds its answer
     Then no "transcript.txt" exists in the job directory
-    And "source.m4a", "audio.wav" and every chunk remain unchanged
+    And "source.m4a" and every chunk remain unchanged
 
   @R3 @R6
   Scenario: Skip empty speech without retry or extra separators
@@ -242,13 +242,12 @@ Feature: Transcribe a video link into a plain-text transcript
     When the user sends "http://videos.example/video" in a private chat
     Then the bot replies with "Transcription failed. Please try again later."
 
-  @R2 @R8
+  @R2 @R8 @TD18
   Scenario: Remove temporary audio after persisting a complete transcript
     Given WireMock serves an ffmpeg-generated 650 second m4a recording at "http://videos.example/video"
     And the Whisper mock returns nonempty text for both chunks
     When the user sends "http://videos.example/video" in a private chat
     Then "transcript.txt" is readable and contains the text returned for both chunks
-    And "audio.wav" does not exist in the job directory
     And the "chunks" directory does not exist in the job directory
     And "source.m4a" remains unchanged
 

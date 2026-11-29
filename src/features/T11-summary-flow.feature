@@ -79,7 +79,7 @@ Feature: Receive a summary and download buttons after sending a video link
     And job.json retains the full original title of 5000 ampersands
     And the summary body retains the full 1500 characters independently of title bounding
 
-  @R7 @R6
+  @R7 @R6 @TD18
   Scenario: Save the published job with both undelivered files
     Given the Telegram mock returns message id 701 for the summary
     When the user sends "http://videos.example/video" in a private chat
@@ -91,7 +91,7 @@ Feature: Receive a summary and download buttons after sending a video link
     And both file entries have expiresAt equal to the successful summary-send time plus 1 hour
     And "source.m4a" has the same hash as the m4a fixture served by WireMock
     And "transcript.txt" is readable and contains the text returned by the Whisper mock
-    And "audio.wav" and the "chunks" directory do not exist in the job directory
+    And the "chunks" directory does not exist in the job directory
     And the Telegram mock receives no sendAudio or sendDocument request
 
   @R7

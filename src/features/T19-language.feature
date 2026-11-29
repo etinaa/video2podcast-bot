@@ -62,7 +62,7 @@ Feature: Keep Russian and English video content in its detected language
       | russian  | ru   | Первая часть. | Вторая часть. | Заключение. | Russian | Все три части включены. |
       | english  | en   | First part.   | Second part.  | Conclusion. | English | All parts are included. |
 
-  @R2 @R3
+  @R2 @R3 @TD18
   Scenario: Include every Russian chunk at the three-hour limit
     Given WireMock serves an ffmpeg-generated 10800 second m4a recording at "http://videos.example/video"
     And the Whisper mock returns text "Часть-00" through "Часть-17" for the corresponding chunks with first language "russian"
@@ -71,7 +71,6 @@ Feature: Keep Russian and English video content in its detected language
     Then the Whisper mock receives all 18 chunks once in playback order
     And the first Whisper request uses language "auto" and every later request uses language "ru"
     And "transcript.txt" contains "Часть-00" through "Часть-17" in order separated by single spaces and followed by one LF newline
-    And "audio.wav" does not exist in the job directory
     And the "chunks" directory does not exist in the job directory
     And "source.m4a" remains unchanged
 

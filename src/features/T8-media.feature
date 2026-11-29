@@ -66,7 +66,7 @@ Feature: Prepare audio after a video link message
     When the user sends "http://videos.example/video?q=a;b&value=$(id)" in a private chat
     Then the yt-dlp mock records the complete URL as one final argument immediately after "--" in the single acquisition invocation
 
-  @R4
+  @R4 @TD18
   Scenario Outline: Report media stage timeouts in chat
     Given the process mock reports a deadline expiry for "<stage>"
     When the user sends "http://videos.example/video" in a private chat
@@ -75,8 +75,7 @@ Feature: Prepare audio after a video link message
     Examples:
       | stage       |
       | acquisition |
-      | WAV         |
-      | split       |
+      | chunks      |
 
   @R5
   Scenario Outline: Enforce the duration limit before downloading
@@ -95,13 +94,14 @@ Feature: Prepare audio after a video link message
       | PT3H  | 10801   | The video is longer than 3 hours. |
       | PT2H  | 7201    | The video is longer than 2 hours. |
 
-  @R5
+  @R5 @TD18
   Scenario Outline: Accept recordings exactly at the duration limit
     Given MAX_VIDEO_DURATION is "<limit>"
     And WireMock serves an ffmpeg-generated <seconds> second m4a recording at "http://videos.example/video"
     And the Whisper mock holds its first answer
     When the user sends "http://videos.example/video" in a private chat
-    Then "source.m4a", "audio.wav" and "chunks/chunk-000.wav" are nonempty files in the job directory
+    Then "source.m4a" and "chunks/chunk-000.wav" are nonempty files in the job directory
+    And "audio.wav" does not exist in the job directory
     And the Whisper mock receives "chunk-000.wav"
 
     Examples:
@@ -152,18 +152,19 @@ Feature: Prepare audio after a video link message
       | {"duration":300}             |
       | {"title":" ","duration":300} |
 
-  @R6 @R7 @R8
+  @R6 @R7 @R8 @TD18
   Scenario: Download a separate m4a audio track and prepare WAV chunks
     Given WireMock serves a media page with a separate ffmpeg-generated 300 second m4a audio track at "http://videos.example/video"
     And the Whisper mock holds its first answer
     When the user sends "http://videos.example/video" in a private chat
     Then the job directory contains exactly one completed source file named "source.m4a"
     And "source.m4a" has the same hash as the m4a fixture served by WireMock
-    And "audio.wav" and "chunks/chunk-000.wav" contain 16000 Hz mono PCM signed 16-bit little-endian audio
+    And "chunks/chunk-000.wav" in the job directory contains 16000 Hz mono PCM signed 16-bit little-endian audio
+    And "audio.wav" does not exist in the job directory
     And "chunks/chunk-000.wav" contains the full recording
     And the Whisper mock receives the bytes of "chunks/chunk-000.wav"
 
-  @R6 @R7 @R8 @TD5
+  @R6 @R7 @R8 @TD5 @TD18
   Scenario: Download combined mp4 video with sound using the best fallback
     Given WireMock serves a media page with only an ffmpeg-generated 300 second combined mp4 video with sound at "http://videos.example/video"
     And that page offers no separate audio-only format
@@ -171,7 +172,8 @@ Feature: Prepare audio after a video link message
     When the user sends "http://videos.example/video" in a private chat
     Then the job directory contains exactly one completed source file named "source.mp4"
     And "source.mp4" has the same hash as the mp4 fixture served by WireMock
-    And "audio.wav" and "chunks/chunk-000.wav" contain 16000 Hz mono PCM signed 16-bit little-endian audio
+    And "chunks/chunk-000.wav" in the job directory contains 16000 Hz mono PCM signed 16-bit little-endian audio
+    And "audio.wav" does not exist in the job directory
     And "chunks/chunk-000.wav" contains the full recording
     And the Whisper mock receives the bytes of "chunks/chunk-000.wav"
 
@@ -212,21 +214,23 @@ Feature: Prepare audio after a video link message
       | only source.m4a.part |
       | only source.m4a.ytdl |
 
-  @R7 @manual_media
-  Scenario: Produce a Whisper-compatible WAV while retaining the source
+  @R7 @manual_media @TD18
+  Scenario: Produce Whisper-compatible WAV chunks while retaining the source
     Given WireMock serves an ffmpeg-generated 300 second WebM recording at "http://videos.example/video"
     And the Whisper mock holds its first answer
     When the user sends "http://videos.example/video" in a private chat
-    Then "audio.wav" in the job directory contains 16000 Hz mono PCM signed 16-bit little-endian audio
+    Then "chunks/chunk-000.wav" in the job directory contains 16000 Hz mono PCM signed 16-bit little-endian audio
+    And "audio.wav" does not exist in the job directory
     And "source.webm" has the same hash as the downloaded source
 
-  @R8 @manual_media
+  @R8 @manual_media @TD18
   Scenario: Split audio into ordered chunks including the final remainder
     Given WireMock serves an ffmpeg-generated 1250 second m4a recording at "http://videos.example/video"
     And the Whisper mock holds its first answer
     When the user sends "http://videos.example/video" in a private chat
     Then "chunks/chunk-000.wav", "chunks/chunk-001.wav" and "chunks/chunk-002.wav" contain approximately 600, 600 and 50 seconds of 16000 Hz mono PCM audio
-    And concatenating their audio in filename order reproduces "audio.wav" without dropped or duplicated intervals
+    And concatenating their decoded audio in filename order reproduces the downloaded source decoded as 16000 Hz mono PCM signed 16-bit little-endian audio without dropped or duplicated intervals
+    And "audio.wav" does not exist in the job directory
 
   @R8 @manual_media
   Scenario Outline: Keep short recordings as one nonempty chunk
@@ -254,17 +258,12 @@ Feature: Prepare audio after a video link message
     When the user sends "http://videos.example/video" in a private chat
     Then the bot replies with "Could not process this video. Please try again later."
 
-  @R7 @R8 @R10
-  Scenario Outline: Report ffmpeg errors safely in chat
-    Given the ffmpeg mock for "<stage>" exits with code 1 and stderr "private /tmp/secret"
+  @R7 @R8 @R10 @TD18
+  Scenario: Report ffmpeg errors safely in chat
+    Given the ffmpeg mock for "chunks" exits with code 1 and stderr "private /tmp/secret"
     When the user sends "http://videos.example/video" in a private chat
     Then the bot replies with "Could not process this video. Please try again later."
     And no Telegram message contains "private /tmp/secret"
-
-    Examples:
-      | stage |
-      | WAV   |
-      | split |
 
   @R9 @R10
   Scenario Outline: Explain yt-dlp failures safely in chat
@@ -289,26 +288,28 @@ Feature: Prepare audio after a video link message
     When the user sends "http://videos.example/video" in a private chat
     Then the bot replies with "This video is private or needs a sign-in."
 
-  @R7
-  Scenario: Report conversion without the expected WAV
-    Given the ffmpeg mock exits with code 0 but creates no "audio.wav"
+  @R7 @TD18
+  Scenario: Report conversion without the expected chunks
+    Given the ffmpeg mock exits with code 0 but creates no chunk files
     When the user sends "http://videos.example/video" in a private chat
     Then the bot replies with "Could not process this video. Please try again later."
 
-  @R7 @stubbed_media
+  @R7 @stubbed_media @TD18
   Scenario: Request Whisper WAV options for a link message
     Given process mocks are enabled for tool argument checks
-    And the ffmpeg mock creates an output fixture at "audio.wav" with exit code 0
+    And the ffmpeg mock creates an output fixture at "chunks/chunk-000.wav" with exit code 0
     And the Whisper mock holds its first answer
     When the user sends "http://videos.example/video" in a private chat
-    Then the ffmpeg mock records separate source and output path arguments
+    Then the ffmpeg mock records exactly one invocation reading "source.m4a" and writing "chunks/chunk-%03d.wav" as separate path arguments
     And the ffmpeg mock records "-vn", "-ar 16000", "-ac 1" and "-c:a pcm_s16le" as options and values
-    And "audio.wav" in the job directory contains the fixture bytes
+    And "chunks/chunk-000.wav" in the job directory contains the fixture bytes
+    And "audio.wav" does not exist in the job directory
 
-  @R8 @stubbed_media
+  @R8 @stubbed_media @TD18
   Scenario: Request ten-minute segments for a link message
     Given process mocks are enabled for tool argument checks
     And the ffmpeg mock creates "chunk-002.wav", "chunk-000.wav" and "chunk-001.wav" fixtures with exit code 0
     When the user sends "http://videos.example/video" in a private chat
-    Then the ffmpeg mock records a segment duration of 600 seconds and audio stream copy
+    Then the ffmpeg mock records exactly one invocation reading "source.m4a" and writing "chunks/chunk-%03d.wav" as separate path arguments
+    And the ffmpeg mock records a segment duration of 600 seconds and audio codec "pcm_s16le"
     And the Whisper mock receives chunks in order "chunk-000.wav, chunk-001.wav, chunk-002.wav"
