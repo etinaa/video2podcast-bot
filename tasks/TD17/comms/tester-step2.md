@@ -1,39 +1,56 @@
-# TD17 tester — step 2 evidence (in progress)
+# TD17 tester — step 2 complete
 
-## Implementation
+## Result
 
-- Added BoundedDownloadSteps / BoundedDownloadSupport for TD17's new acquisition, duration/size boundaries, final-size race, terminal failure, cleanup, preserved messages, retained-job isolation and subsequent-job scenarios.
-- Added BoundedMediaServer, a loopback streaming upstream reached through the real guarded proxy and injected DNS/connector boundary. WireMock serves the metadata page; the streaming upstream serves real local media, finite HLS/DASH manifests and unfinished chunked responses. It records payload requests/bytes and holds a response after an oversized prefix. Generated assets remain under target or the existing src/it media fixture directory.
-- Adapted PipelineWorld and tester-owned ProcessRunner doubles to the approved watchdog SAM and tagged single-run metadata. Reused shared step phrases, with fixture-aware dispatch for existing T16/T18 language.
-- Adapted T8 argument assertions, MetadataProjectionIT, ScenarioFixtureIT and EgressGuardIT to a single acquisition. The existing local playlist fixture now also checks no media GET request.
-- No production/unit-test/feature files modified by tester; no index/branch/commit changes.
+The final role-approved full verification command completed with **BUILD SUCCESS** (2026-11-29, 7m55s):
 
-## Verification so far
+```sh
+JAVA_HOME="$HOME/.sdkman/candidates/java/current" ./mvnw verify > target/tester-verify.log 2>&1
+```
 
-1. `./mvnw test-compile` passes after the new production contracts became available.
-2. A focused runtime attempt inside the sandbox failed to bind WireMock's localhost sockets (`Operation not permitted`), not on a product assertion.
-3. Full verify uses the exact tester-role pre-approved external command. The first run overlapped a developer build and lost generated test classes; developer confirmed the overlap. Preserved at target/td17-verify-concurrent-build.log.
-4. A serialized full run passed unit tests but failed the standalone real-playlist regression and exposed duplicate Cucumber glue introduced by reused phrases. The playlist evidence was diagnosed on the next runtime run (Q-tester-4). Fixed by reusing the existing step bindings; preserved at target/td17-verify-step-binding-errors.log.
-5. Cucumber **binding-only** dry run with DefaultObjectFactory passes 563 scenarios / 9092 steps. This starts no application context and does not establish runtime correctness. target/td17-glue-check.log.
-6. Next full verify stopped at the existing TD20 flake: OllamaLlmClientTest.aStallAfterTheHeadersAndPartialBodyTimesOut expected TIMEOUT, got OTHER (1205 unit tests, one failure). Developer confirms no TD17 changes under summary and attributes the 2.5s fixture close to the known flake. target/td17-verify-ollama-flake.log; Q-tester-3.
-7. Test files formatted with scoped Spotless; subsequent source-review changes still need formatting and runtime verification. No failing test or gate has been skipped/relaxed.
+- Unit tests: **1206**, zero failures/errors/skips.
+- Cucumber: **563 automated scenarios / 9098 steps passed**, including every **48 TD17** case.
+- Failsafe aggregate: **658 test cases**, zero failures/errors, five existing `@manual_media` exclusions from src/it/resources/junit-platform.properties. Those exclusions predate TD17 and are unchanged.
+- Unit coverage: **98.17% lines (3053 covered / 57 missed)**; **92.96% branches (1333 covered / 101 missed)**. Both independent 90% gates pass.
+- Spotless, PMD and SpotBugs pass (zero BugInstances); scoped tester formatting and git diff --check pass.
+- No failures remain attributed to missing code. No open tester questions.
 
-## Pending
+The focused runtime check also passed: MetadataProjectionIT **2/2** and TD17 **48 scenarios / 617 steps**, in target/td17-focused.log. That explicitly filtered run was used during development; the final regression result above uses the repository's full configured suite.
 
-Developer requested an exclusive Maven interval for a unit verification; tester acknowledged. After it completes: format final tester files, run the exact full verify serially, inspect every TD17 and regression failure, and report final counts. Real held-response and eligibility fixtures are implemented but have not yet had a valid complete runtime pass.
+## Changes for review
 
-## Runtime finding Q-tester-4
+New tester-owned files in src/it/java/com/video2podcast/functional/:
 
-The existing real XSPF playlist emits no pre_process metadata tag when the playlist_index filter skips early. MetadataProjectionIT therefore sees generic FAILED instead of the required unsupported message. Sent process evidence to architect/developer; retained the assertion. This is a production contract issue, not missing implementation or a fake-process artifact.
+- **BoundedDownloadSteps.java**: step definitions for single-run acquisition, duration/size boundaries, final-size race, safe terminal failure, cleanup, unrelated-job isolation and worker recovery.
+- **BoundedDownloadSupport.java**: deterministic fake-process growth/final-size/refusal arrangements, durable snapshots and deferred scheduler control.
+- **BoundedMediaServer.java**: loopback streaming upstream reached through the real guarded proxy with injected fixture DNS/connector. WireMock serves the metadata page; local native HTTP, finite HLS and static DASH fixtures deliver media bytes and hold the unfinished response. Server diagnostics record requests/bytes and whether release happened.
 
-## First complete runtime execution
+Adapted existing harness/steps: PipelineWorld, PipelineSetupSteps, PipelineAssertionSteps, MediaAssertionSteps, FailureModeSteps, EgressWorld, AudioSupport, RetentionSupport, DeliveryConcurrencySupport and TranscriptWorld. They now use the three-argument watchdog process seam and tagged single-run metadata; existing shared step phrases are reused. A scenario environment property source supplies the stale METADATA_TIMEOUT value.
 
-`target/td17-verify-runtime-first.log`: 1205 unit tests passed; Cucumber executed 563 scenarios (531 passed, 32 failed). Integration aggregate: 658 test cases, 25 failures / 8 errors (includes the standalone playlist regression). Every failing case was inspected:
+Adapted existing integration tests: MetadataProjectionIT, EgressGuardIT and ScenarioFixtureIT. Playlist rejection now proves one acquisition plus no media GET; proxy and pipeline assertions follow the single-run contract. Existing Whisper retry assertions still require two attempts.
 
-- 20 existing T9/T19 failures came from an accidental tester migration edit changing the shared "exactly twice" Whisper assertion to one attempt. Restored the original two-attempt assertion; unrelated unit/production behavior unchanged.
-- Four new real duration cases had an unnecessary extractor media probe because the tester page omitted encodingFormat. Added MIME metadata to give the extractor a direct media result; strict no-payload assertions retained.
-- Five held-stream cases did not get actual file bytes across the threshold before the downloader's next blocking read. Increased finite prefix to 4 MiB; the held remainder and active-cancellation expectations remain.
-- Real collection cases (standalone and TD17) found the production playlist evidence regression (Q-tester-4). Architect/developer added same-run playlist:v2p-playlist; tester re-reviewed api.md/D21 after this run, renewed design approval, and aligned fake collection metadata / argument assertion.
-- One stderr example unintentionally contained a legacy private marker in a path (Q-tester-5). Analyst corrected it to /tmp/secret and added raw-output privacy assertion; documented legacy classification stays unchanged.
+Tester changed no production code, unit tests, feature files, dependencies, coverage thresholds, index or branch. The orchestrator owns commits.
 
-Test source corrections are ready. Waiting for the developer's exclusive unit verification interval to finish before formatting/running tests. No test has been skipped or relaxed.
+## Runtime evidence and corrections
+
+- Real XSPF regression exposed missing pre_process metadata on an early playlist filter skip. Q-tester-4 led the architect/developer to add the same-run `playlist:v2p-playlist` marker. Re-reviewed api.md/D21 and renewed approval. Existing real playlist test passes with the fix.
+- Q-tester-5 exposed an analyst diagnostic fixture containing a legacy private marker in a path. Analyst corrected the generic fixture to /tmp/secret and added raw-stderr privacy assertions; the existing classifier contract remains unchanged. Re-reviewed the revised feature and renewed approval after its reset.
+- Corrected tester fixtures to expose JSON-LD encodingFormat, allowing pre-download eligibility assertions without an extractor payload probe. Held responses send a 4 MiB prefix so yt-dlp's buffered reads place bytes above the 1 MiB disk limit before the remainder is held. No no-payload or cancellation assertion was relaxed.
+- Restored the shared Whisper "exactly twice" assertion after an invocation migration edit accidentally changed it to one. All T9/T19 regressions now pass.
+- Earlier overlapping builds lost test class files; subsequent builds were serialized. The known TD20 Ollama timeout-fixture flake occurred in an intermediate unit run but passed in the final full run without skipping or changing it.
+
+All four real unknown-size transports (audio HTTP, combined MP4 HTTP, HLS and DASH), plus underestimated HLS, prove refusal/cleanup and observed downloader-tree exit while the remaining response is still held, before the download deadline. Exact/under-size successes, known-size refusal before payload bytes, retained messages, no deferred retry, preserved unrelated files and the following successful job all pass.
+
+Representative focused diagnostics (under target; not committed assets):
+
+- HTTP audio: target/pipeline-it-8253014438881574251/bounded-upstream.log
+- Combined MP4: target/pipeline-it-17270798760974177238/bounded-upstream.log
+- HLS: target/pipeline-it-8878907123276840024/bounded-upstream.log
+- DASH: target/pipeline-it-5899606933409109950/bounded-upstream.log
+- Underestimated HLS: target/pipeline-it-5649652607177183430/bounded-upstream.log
+
+Each records 4,194,304 bytes sent, held=true, released=false and no fixture failure. Final suite reports and logs are in target/failsafe-reports, target/surefire-reports and target/tester-verify.log.
+
+Intermediate evidence is preserved in target/td17-verify-concurrent-build.log, td17-verify-step-binding-errors.log, td17-verify-ollama-flake.log and td17-verify-runtime-first.log. These are superseded by the final successful verification.
+
+STATUS: DONE

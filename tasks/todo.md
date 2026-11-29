@@ -435,7 +435,7 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: T12, T13, T14
   - Files: `bot/DeliveryCallbackHandler.java`, `job/DeliveryService.java`, `job/JobStore.java` (restart recovery), `config/*`, unit tests, `src/features`, `src/it`
 
-- [~] **TD17 [debt]: One yt-dlp call with a file size limit** (M)
+- [x] **TD17 [debt]: One yt-dlp call with a file size limit** (M)
   - Why: review 2026-11-26, findings 8, 9. yt-dlp runs twice per job (metadata, then download), and nothing limits the download size, so a source with no audio-only format can fill the disk.
   - Type: product task (owner, 2026-11-29): full team.
   - Acceptance:

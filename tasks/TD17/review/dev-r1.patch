@@ -1,0 +1,2032 @@
+diff --git a/.env.example b/.env.example
+index 48f7e18..d7dc109 100644
+--- a/.env.example
++++ b/.env.example
+@@ -34,7 +34,9 @@ ADMIN_USER_ID=
+ # WORK_DIR=/work
+ # MAX_VIDEO_DURATION=PT3H
+ # JOB_RETENTION=PT1H
+-# METADATA_TIMEOUT=PT1M
++# Largest source yt-dlp may download (binary units: 2GB, 500MB, 1048576B; a plain number is bytes; must be > 0).
++# MAX_DOWNLOAD_SIZE=2GB
++# One yt-dlp run, extraction and download together.
+ # DOWNLOAD_TIMEOUT=PT30M
+ # FFMPEG_TIMEOUT=PT30M
+ # JOB_SWEEP_INTERVAL=PT1M
+diff --git a/docs/host-setup.md b/docs/host-setup.md
+index b587bbe..0f75c72 100644
+--- a/docs/host-setup.md
++++ b/docs/host-setup.md
+@@ -142,6 +142,12 @@ The queue is the file `deferred-jobs.json` in the directory of `ACCESS_FILE` (th
+ 
+ Every `yt-dlp` run of the bot goes through a small HTTP proxy inside the bot (`127.0.0.1`, random port, a new token for each run; see D19 in `docs/decisions.md`). The proxy looks the host name up itself, refuses the connection when **any** answer is in a non-public range, and connects only to the address it checked. A refused connection ends the job with "This link is not a supported video." The proxy needs no setting and no published port.
+ 
++### Download size and timeout (TD17)
++
++Each job runs `yt-dlp` once; it prints the metadata, refuses a video over `MAX_VIDEO_DURATION` before downloading, and downloads the audio. `DOWNLOAD_TIMEOUT` (default `PT30M`) covers that whole run. `METADATA_TIMEOUT` no longer exists; a leftover value in `.env` is ignored.
++
++`MAX_DOWNLOAD_SIZE` (default `2GB`, binary units: `500MB`, `1048576B`; a plain number is bytes; zero or negative stops the bot at start) limits the downloaded source. A source of known size above it is refused before download. When the size is not known (HLS, chunked HTTP) the bot checks the size of the files in the job directory every 250 ms and kills `yt-dlp` once they pass the limit, so the disk can grow a little beyond the limit before the stop. Either way the user gets "The video file is larger than 2 GB." (the limit as configured), the job directory is removed, and there is no retry button or deferred retry. The limit is not Telegram's 50 MB upload limit: a larger source is still compressed for upload.
++
+ Blocked IPv4 ranges: `0.0.0.0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168/16`, `198.18/15`, `198.51.100/24`, `203.0.113/24`, `224/4`, `240/4`. IPv6 passes only inside `2000::/3`, minus `2001::/23`, `2001:db8::/32`, `3fff::/20` and `2002::/16`. IPv4-mapped IPv6 addresses count as their IPv4 address.
+ 
+ Things to know on the host:
+diff --git a/src/main/java/com/video2podcast/config/AppProperties.java b/src/main/java/com/video2podcast/config/AppProperties.java
+index 8966cc6..1f72f7d 100644
+--- a/src/main/java/com/video2podcast/config/AppProperties.java
++++ b/src/main/java/com/video2podcast/config/AppProperties.java
+@@ -3,6 +3,7 @@ package com.video2podcast.config;
+ import java.nio.file.Path;
+ import java.time.Duration;
+ import org.springframework.boot.context.properties.ConfigurationProperties;
++import org.springframework.util.unit.DataSize;
+ 
+ @ConfigurationProperties(prefix = "app")
+ public record AppProperties(
+@@ -31,14 +32,25 @@ public record AppProperties(
+   /** {@code timeout} is how long one service check may take, at startup and before each job. */
+   public record Health(Duration timeout) {}
+ 
++  /**
++   * {@code maxDownloadSize} is the largest source yt-dlp may write (binary units); {@code
++   * downloadTimeout} bounds the one yt-dlp run, extraction and download together.
++   */
+   public record Jobs(
+       Path workDir,
+       Duration maxVideoDuration,
++      DataSize maxDownloadSize,
+       Duration retention,
+-      Duration metadataTimeout,
+       Duration downloadTimeout,
+       Duration ffmpegTimeout,
+-      Duration sweepInterval) {}
++      Duration sweepInterval) {
++
++    public Jobs {
++      if (maxDownloadSize == null || maxDownloadSize.toBytes() <= 0) {
++        throw new IllegalArgumentException("MAX_DOWNLOAD_SIZE must be a positive size");
++      }
++    }
++  }
+ 
+   /**
+    * {@code retryInterval} is the wait between two passes over the parked links (and before the
+diff --git a/src/main/java/com/video2podcast/job/JobFailure.java b/src/main/java/com/video2podcast/job/JobFailure.java
+index 8f6d46b..9241461 100644
+--- a/src/main/java/com/video2podcast/job/JobFailure.java
++++ b/src/main/java/com/video2podcast/job/JobFailure.java
+@@ -1,6 +1,7 @@
+ package com.video2podcast.job;
+ 
+ import java.time.Duration;
++import org.springframework.util.unit.DataSize;
+ 
+ /**
+  * A job failed in a way the user may be told about. The message is one of a few fixed English
+@@ -20,7 +21,8 @@ public class JobFailure extends RuntimeException {
+     NO_SPEECH,
+     SERVICE_UNREACHABLE,
+     SUMMARY_UNREACHABLE,
+-    UNSUPPORTED_LANGUAGE
++    UNSUPPORTED_LANGUAGE,
++    TOO_LARGE
+   }
+ 
+   private final Kind kind;
+@@ -82,6 +84,11 @@ public class JobFailure extends RuntimeException {
+     return new JobFailure(Kind.TOO_LONG, "The video is longer than " + formatLimit(limit) + ".");
+   }
+ 
++  public static JobFailure tooLarge(DataSize limit) {
++    return new JobFailure(
++        Kind.TOO_LARGE, "The video file is larger than " + formatSize(limit) + ".");
++  }
++
+   /**
+    * The refusal of a video in another language. {@code code} comes from Whisper's language list
+    * (letters only, or "unknown").
+@@ -113,9 +120,25 @@ public class JobFailure extends RuntimeException {
+       case SERVICE_UNREACHABLE -> "The transcription server is unreachable.";
+       case SUMMARY_UNREACHABLE -> "The summary server is unreachable.";
+       case UNSUPPORTED_LANGUAGE -> "Only English and Russian videos are supported.";
++      case TOO_LARGE -> "The video file is too large.";
+     };
+   }
+ 
++  /** The largest of GB, MB and KB that divides the size exactly, else bytes. */
++  private static String formatSize(DataSize limit) {
++    long bytes = limit.toBytes();
++    if (bytes > 0 && bytes % DataSize.ofGigabytes(1).toBytes() == 0) {
++      return bytes / DataSize.ofGigabytes(1).toBytes() + " GB";
++    }
++    if (bytes > 0 && bytes % DataSize.ofMegabytes(1).toBytes() == 0) {
++      return bytes / DataSize.ofMegabytes(1).toBytes() + " MB";
++    }
++    if (bytes > 0 && bytes % DataSize.ofKilobytes(1).toBytes() == 0) {
++      return bytes / DataSize.ofKilobytes(1).toBytes() + " KB";
++    }
++    return bytes + " bytes";
++  }
++
+   private static String formatLimit(Duration limit) {
+     long hours = limit.toHours();
+     long minutes = limit.toMinutesPart();
+diff --git a/src/main/java/com/video2podcast/job/PipelineService.java b/src/main/java/com/video2podcast/job/PipelineService.java
+index 1c9b800..3947b97 100644
+--- a/src/main/java/com/video2podcast/job/PipelineService.java
++++ b/src/main/java/com/video2podcast/job/PipelineService.java
+@@ -1,6 +1,7 @@
+ package com.video2podcast.job;
+ 
+ import com.video2podcast.config.AppProperties;
++import com.video2podcast.media.DownloadedMedia;
+ import com.video2podcast.media.FfmpegRunner;
+ import com.video2podcast.media.VideoMetadata;
+ import com.video2podcast.media.YtDlpClient;
+@@ -92,8 +93,9 @@ public class PipelineService {
+       throw JobFailure.of(JobFailure.Kind.FAILED, e);
+     }
+     progress.downloading();
+-    VideoMetadata meta = ytDlp.fetchMetadata(request.url());
+-    Path source = ytDlp.downloadAudio(request.url(), dir);
++    DownloadedMedia media = ytDlp.download(request.url(), dir);
++    VideoMetadata meta = media.metadata();
++    Path source = media.source();
+     Path wav = ffmpeg.toWav(source, dir);
+     List<Path> chunks = ffmpeg.split(wav, dir);
+     Transcription transcribed = transcription.transcribe(dir, chunks, progress::transcribing);
+diff --git a/src/main/java/com/video2podcast/media/DefaultProcessRunner.java b/src/main/java/com/video2podcast/media/DefaultProcessRunner.java
+index 218efe1..64b5bc5 100644
+--- a/src/main/java/com/video2podcast/media/DefaultProcessRunner.java
++++ b/src/main/java/com/video2podcast/media/DefaultProcessRunner.java
+@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
+ import java.time.Duration;
+ import java.util.List;
+ import java.util.concurrent.TimeUnit;
++import java.util.function.Supplier;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+@@ -25,6 +26,7 @@ public class DefaultProcessRunner implements ProcessRunner {
+ 
+   static final int MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+   private static final Duration CLEANUP_BUDGET = Duration.ofSeconds(5);
++  private static final long POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+   private static final long GRACE_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
+ 
+   /** Collects up to {@link #MAX_OUTPUT_BYTES} and keeps reading (and dropping) the rest. */
+@@ -126,7 +128,7 @@ public class DefaultProcessRunner implements ProcessRunner {
+   }
+ 
+   @Override
+-  public ProcessResult run(List<String> args, Duration timeout) {
++  public ProcessResult run(List<String> args, Duration timeout, Supplier<JobFailure> watchdog) {
+     if (timeout == null || timeout.isZero() || timeout.isNegative()) {
+       throw new IllegalArgumentException("timeout must be positive");
+     }
+@@ -138,10 +140,7 @@ public class DefaultProcessRunner implements ProcessRunner {
+       outThread.start();
+       errThread.start();
+       try {
+-        if (!child.waitFor(timeout.toNanos())) {
+-          killAndCleanUp(child, outThread, errThread);
+-          throw JobFailure.of(JobFailure.Kind.TIMEOUT);
+-        }
++        awaitExit(child, timeout, watchdog, outThread, errThread);
+         long deadline = System.nanoTime() + CLEANUP_BUDGET.toNanos();
+         join(outThread, deadline);
+         join(errThread, deadline);
+@@ -160,6 +159,43 @@ public class DefaultProcessRunner implements ProcessRunner {
+     }
+   }
+ 
++  /** Waits for the exit in slices, asking the watchdog between them; kills the tree on a stop. */
++  private static void awaitExit(
++      Child child,
++      Duration timeout,
++      Supplier<JobFailure> watchdog,
++      Thread outThread,
++      Thread errThread)
++      throws InterruptedException {
++    long end = System.nanoTime() + timeout.toNanos();
++    boolean exited = false;
++    while (!exited) {
++      long left = end - System.nanoTime();
++      if (left <= 0) {
++        killAndCleanUp(child, outThread, errThread);
++        throw JobFailure.of(JobFailure.Kind.TIMEOUT);
++      }
++      exited = child.waitFor(Math.min(left, POLL_NANOS));
++      if (!exited) {
++        JobFailure stop = ask(watchdog);
++        if (stop != null) {
++          killAndCleanUp(child, outThread, errThread);
++          throw stop;
++        }
++      }
++    }
++  }
++
++  // A broken watchdog must stop the run, not leave a download unbounded.
++  @SuppressWarnings("PMD.AvoidCatchingGenericException")
++  private static JobFailure ask(Supplier<JobFailure> watchdog) {
++    try {
++      return watchdog.get();
++    } catch (RuntimeException e) {
++      return JobFailure.of(JobFailure.Kind.FAILED, e);
++    }
++  }
++
+   private static JobFailure outputTooLarge(List<String> args) {
+     if (LOG.isWarnEnabled()) {
+       LOG.warn("{} wrote more than {} bytes to stdout", args.get(0), MAX_OUTPUT_BYTES);
+diff --git a/src/main/java/com/video2podcast/media/DownloadedMedia.java b/src/main/java/com/video2podcast/media/DownloadedMedia.java
+new file mode 100644
+index 0000000..5b1c37f
+--- /dev/null
++++ b/src/main/java/com/video2podcast/media/DownloadedMedia.java
+@@ -0,0 +1,6 @@
++package com.video2podcast.media;
++
++import java.nio.file.Path;
++
++/** The result of the one yt-dlp run: what it printed about the video and the file it wrote. */
++public record DownloadedMedia(VideoMetadata metadata, Path source) {}
+diff --git a/src/main/java/com/video2podcast/media/ProcessRunner.java b/src/main/java/com/video2podcast/media/ProcessRunner.java
+index ce34bd7..1ae0cd6 100644
+--- a/src/main/java/com/video2podcast/media/ProcessRunner.java
++++ b/src/main/java/com/video2podcast/media/ProcessRunner.java
+@@ -3,16 +3,27 @@ package com.video2podcast.media;
+ import com.video2podcast.job.JobFailure;
+ import java.time.Duration;
+ import java.util.List;
++import java.util.function.Supplier;
+ 
+ /** The only seam to the operating system; tests and the functional harness replace it. */
+ public interface ProcessRunner {
+ 
++  /** As {@code run(args, timeout, () -> null)}. */
++  default ProcessResult run(List<String> args, Duration timeout) {
++    return run(args, timeout, () -> null);
++  }
++
+   /**
+    * Runs {@code args[0]} with {@code args[1..]} (no shell) and waits at most {@code timeout}. A
+-   * non-zero exit is reported in the result, not thrown.
++   * non-zero exit is reported in the result, not thrown. While the process runs, {@code watchdog}
++   * is called about every 250 ms on the calling thread; a non-null result is thrown after the whole
++   * process tree was killed and the streams were closed (the cleanup of a timeout). The watchdog is
++   * not called after the process ended. If it throws a RuntimeException the run is stopped the same
++   * way and the call fails with {@code FAILED}.
+    *
+    * @throws JobFailure {@code TIMEOUT} when the process had to be killed, {@code FAILED} when it
+-   *     cannot start or the thread is interrupted
++   *     cannot start, the thread is interrupted or the watchdog threw, else the failure the
++   *     watchdog returned
+    */
+-  ProcessResult run(List<String> args, Duration timeout);
++  ProcessResult run(List<String> args, Duration timeout, Supplier<JobFailure> watchdog);
+ }
+diff --git a/src/main/java/com/video2podcast/media/YtDlpClient.java b/src/main/java/com/video2podcast/media/YtDlpClient.java
+index 7f5a8b4..ecb36f5 100644
+--- a/src/main/java/com/video2podcast/media/YtDlpClient.java
++++ b/src/main/java/com/video2podcast/media/YtDlpClient.java
+@@ -6,6 +6,7 @@ import com.video2podcast.job.JobFailure;
+ import com.video2podcast.storage.Json;
+ import java.io.IOException;
+ import java.math.BigDecimal;
++import java.math.BigInteger;
+ import java.math.RoundingMode;
+ import java.nio.file.DirectoryStream;
+ import java.nio.file.Files;
+@@ -15,10 +16,13 @@ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.Set;
++import java.util.function.Supplier;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-/** Asks yt-dlp for a video's metadata and downloads its audio. */
++/** Downloads a video's audio and reads its metadata in one yt-dlp run. */
+ public class YtDlpClient {
+ 
+   private static final Logger LOG = LoggerFactory.getLogger(YtDlpClient.class);
+@@ -31,6 +35,20 @@ public class YtDlpClient {
+    */
+   private static final String PRINT_FIELDS = "%(.{title,duration,is_live,_type,playlist_index})j";
+ 
++  /** Starts the one stdout line with the metadata; yt-dlp's other lines are ignored. */
++  private static final String META_TAG = "v2p-meta ";
++
++  /**
++   * Printed once for a collection and never for a single video. The filter skips a playlist entry
++   * before the metadata line, so this line is the evidence that the link is a collection.
++   */
++  private static final String PLAYLIST_TAG = "v2p-playlist ";
++
++  /** What yt-dlp prints on stdout, without quiet mode, when a known size is above the limit. */
++  private static final Pattern SIZE_REFUSAL =
++      Pattern.compile(
++          "\\[download] File is larger than max-filesize \\((\\d+) bytes > \\d+ bytes\\)\\. Aborting\\.");
++
+   private static final Set<String> COLLECTIONS = Set.of("playlist", "multi_video");
+ 
+   /**
+@@ -57,81 +75,129 @@ public class YtDlpClient {
+   }
+ 
+   /**
+-   * @throws JobFailure UNSUPPORTED (bad URL, live or no duration), TOO_LONG, PRIVATE, FAILED,
+-   *     TIMEOUT
+-   */
+-  public VideoMetadata fetchMetadata(String url) {
+-    validator.validateResolved(url);
+-    ProcessResult result =
+-        runProxied(
+-            List.of(
+-                "yt-dlp",
+-                "--no-playlist",
+-                "--playlist-items",
+-                "1",
+-                "--no-warnings",
+-                "--skip-download",
+-                "--print",
+-                PRINT_FIELDS),
+-            url,
+-            jobs.metadataTimeout(),
+-            null);
+-    requireSuccess(result, url);
+-    return parse(result.stdout());
+-  }
+-
+-  /**
+-   * Downloads into {@code jobDir} as {@code source.<ext>} and returns that file.
++   * One yt-dlp run: it prints the metadata, skips a video that fails the duration filter, refuses a
++   * known size above the limit and otherwise downloads into {@code jobDir} as {@code source.<ext>}
++   * while a watchdog bounds the bytes on disk. The files of a failed run are removed.
+    *
+-   * @throws JobFailure as for {@link #fetchMetadata}
++   * @throws JobFailure UNSUPPORTED (bad URL, collection, live, no duration, blocked), TOO_LONG,
++   *     TOO_LARGE, PRIVATE, FAILED, TIMEOUT
+    */
+-  public Path downloadAudio(String url, Path jobDir) {
++  public DownloadedMedia download(String url, Path jobDir) {
+     validator.validateResolved(url);
+     if (!Files.isDirectory(jobDir)) {
+       throw JobFailure.of(JobFailure.Kind.FAILED);
+     }
+-    for (Path stale : sourceFiles(jobDir, true)) {
+-      try {
+-        Files.deleteIfExists(stale);
+-      } catch (IOException e) {
+-        throw JobFailure.of(JobFailure.Kind.FAILED, e);
+-      }
++    removeSources(jobDir);
++    try {
++      return runOnce(url, jobDir);
++    } catch (JobFailure failure) {
++      removeSources(jobDir);
++      throw failure;
+     }
++  }
++
++  private DownloadedMedia runOnce(String url, Path jobDir) {
++    long limit = jobs.maxDownloadSize().toBytes();
+     // yt-dlp reads % in -o as a template marker, and the work directory is configurable.
+     String template = jobDir.toString().replace("%", "%%") + "/source.%(ext)s";
+-    ProcessResult result =
+-        runProxied(
+-            List.of(
+-                "yt-dlp",
+-                "--no-playlist",
+-                "--playlist-items",
+-                "1",
+-                "--no-warnings",
+-                "-f",
+-                FORMAT,
+-                "--match-filter",
+-                "!is_live",
+-                "-o",
+-                template),
+-            url,
+-            jobs.downloadTimeout(),
+-            jobDir);
+-    requireSuccess(result, url);
+-    List<Path> sources = sourceFiles(jobDir, false);
+-    if (sources.size() != 1) {
++    List<String> options =
++        List.of(
++            "yt-dlp",
++            "--no-playlist",
++            "--playlist-items",
++            "1",
++            "--no-warnings",
++            "--no-simulate",
++            "--no-quiet",
++            "--no-progress",
++            "--print",
++            "pre_process:" + META_TAG + PRINT_FIELDS,
++            "--print",
++            "playlist:" + PLAYLIST_TAG + "%(.{_type})j",
++            "-f",
++            FORMAT,
++            "--match-filters",
++            "!is_live & duration>0 & duration<="
++                + jobs.maxVideoDuration().toSeconds()
++                + " & !playlist_index",
++            "--max-filesize",
++            Long.toString(limit),
++            "-o",
++            template);
++    ProcessResult result = runProxied(options, url, jobDir, () -> watch(jobDir, limit));
++    if (lines(result.stdout()).stream().anyMatch(line -> line.startsWith(PLAYLIST_TAG))) {
++      throw JobFailure.of(JobFailure.Kind.UNSUPPORTED);
++    }
++    VideoMetadata metadata = metadataOf(result, url);
++    if (result.exitCode() != 0) {
++      requireSuccess(result, url);
++    }
++    List<Path> completed = sourceFiles(jobDir, false);
++    Path source = completed.size() == 1 ? completed.get(0) : null;
++    if (source != null && sizeOf(source) == 0) {
++      source = null;
++    }
++    if (source == null) {
++      if (completed.isEmpty() && refusedAsTooLarge(result.stdout(), limit)) {
++        throw JobFailure.tooLarge(jobs.maxDownloadSize());
++      }
+       throw JobFailure.of(JobFailure.Kind.FAILED);
+     }
+-    return sources.get(0);
++    if (sizeOf(source) > limit) {
++      throw JobFailure.tooLarge(jobs.maxDownloadSize());
++    }
++    return new DownloadedMedia(metadata, source);
++  }
++
++  /** The failure to stop the run with once the files of the download are over the limit. */
++  private JobFailure watch(Path jobDir, long limit) {
++    long total = 0;
++    for (Path file : sourceFiles(jobDir, true)) {
++      total += sizeOf(file);
++    }
++    return total > limit ? JobFailure.tooLarge(jobs.maxDownloadSize()) : null;
++  }
++
++  private static long sizeOf(Path file) {
++    try {
++      return Files.size(file);
++    } catch (IOException e) {
++      return 0;
++    }
++  }
++
++  private static boolean refusedAsTooLarge(String stdout, long limit) {
++    for (String line : lines(stdout)) {
++      Matcher match = SIZE_REFUSAL.matcher(line);
++      if (match.matches()
++          && new BigInteger(match.group(1)).compareTo(BigInteger.valueOf(limit)) > 0) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  private static List<String> lines(String text) {
++    return text == null ? List.of() : text.lines().toList();
++  }
++
++  private static void removeSources(Path jobDir) {
++    try {
++      for (Path file : sourceFiles(jobDir, true)) {
++        Files.deleteIfExists(file);
++      }
++    } catch (IOException | JobFailure e) {
++      LOG.warn("Could not remove the files of a download", e);
++    }
+   }
+ 
+   /**
+    * Runs yt-dlp with every connection going through the egress proxy. A block recorded by the proxy
+-   * wins over the exit code and over a runner failure: the call ends with {@code UNSUPPORTED} and
+-   * the downloaded files (when {@code jobDir} is given) are removed. Without a running proxy yt-dlp
+-   * is never started.
++   * wins over the exit code, a runner failure and the watchdog: the call ends with {@code
++   * UNSUPPORTED}. Without a running proxy yt-dlp is never started.
+    */
+   private ProcessResult runProxied(
+-      List<String> options, String url, Duration timeout, Path jobDir) {
++      List<String> options, String url, Path jobDir, Supplier<JobFailure> watchdog) {
+     EgressProxy.Lease lease;
+     try {
+       lease = proxy.open();
+@@ -144,7 +210,7 @@ public class YtDlpClient {
+       args.addAll(List.of("--proxy", lease.proxyUrl(), "--", url));
+       ProcessResult result;
+       try {
+-        result = runner.run(args, timeout);
++        result = runner.run(args, jobs.downloadTimeout(), watchdog);
+       } catch (JobFailure failure) {
+         if (lease.blocked()) {
+           throw blocked(jobDir, failure);
+@@ -159,20 +225,25 @@ public class YtDlpClient {
+   }
+ 
+   private static JobFailure blocked(Path jobDir, JobFailure cause) {
+-    if (jobDir != null) {
+-      try {
+-        for (Path file : sourceFiles(jobDir, true)) {
+-          Files.deleteIfExists(file);
+-        }
+-      } catch (IOException | JobFailure e) {
+-        LOG.warn("Could not remove the files of a blocked download", e);
+-      }
+-    }
++    removeSources(jobDir);
+     return cause == null
+         ? JobFailure.of(JobFailure.Kind.UNSUPPORTED)
+         : JobFailure.of(JobFailure.Kind.UNSUPPORTED, cause);
+   }
+ 
++  /** The metadata the run printed; without it a failed run is classified from stderr. */
++  private VideoMetadata metadataOf(ProcessResult result, String url) {
++    for (String line : lines(result.stdout())) {
++      if (line.startsWith(META_TAG)) {
++        return parse(line.substring(META_TAG.length()));
++      }
++    }
++    if (result.exitCode() != 0) {
++      requireSuccess(result, url);
++    }
++    throw JobFailure.of(JobFailure.Kind.FAILED);
++  }
++
+   private void requireSuccess(ProcessResult result, String url) {
+     if (result.exitCode() != 0) {
+       String stderr = result.stderr() == null ? "" : result.stderr();
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index 485843d..6b83bac 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -24,8 +24,8 @@ app:
+   jobs:
+     work-dir: ${WORK_DIR:/work}
+     max-video-duration: ${MAX_VIDEO_DURATION:PT3H}
++    max-download-size: ${MAX_DOWNLOAD_SIZE:2GB}
+     retention: ${JOB_RETENTION:PT1H}
+-    metadata-timeout: ${METADATA_TIMEOUT:PT1M}
+     download-timeout: ${DOWNLOAD_TIMEOUT:PT30M}
+     ffmpeg-timeout: ${FFMPEG_TIMEOUT:PT30M}
+     sweep-interval: ${JOB_SWEEP_INTERVAL:PT1M}
+diff --git a/src/test/java/com/video2podcast/config/AppPropertiesTest.java b/src/test/java/com/video2podcast/config/AppPropertiesTest.java
+index a7d37ba..fa70461 100644
+--- a/src/test/java/com/video2podcast/config/AppPropertiesTest.java
++++ b/src/test/java/com/video2podcast/config/AppPropertiesTest.java
+@@ -9,6 +9,7 @@ import java.time.Duration;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.beans.factory.annotation.Autowired;
+ import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.util.unit.DataSize;
+ 
+ @SpringBootTest(properties = {"app.telegram.bot-token=test-token", "app.telegram.admin-user-id=42"})
+ class AppPropertiesTest {
+@@ -36,7 +37,7 @@ class AppPropertiesTest {
+     assertThat(props.jobs().workDir()).isEqualTo(Path.of("/work"));
+     assertThat(props.jobs().maxVideoDuration()).isEqualTo(Duration.ofHours(3));
+     assertThat(props.jobs().retention()).isEqualTo(Duration.ofHours(1));
+-    assertThat(props.jobs().metadataTimeout()).isEqualTo(Duration.ofMinutes(1));
++    assertThat(props.jobs().maxDownloadSize()).isEqualTo(DataSize.ofGigabytes(2));
+     assertThat(props.jobs().downloadTimeout()).isEqualTo(Duration.ofMinutes(30));
+     assertThat(props.jobs().ffmpegTimeout()).isEqualTo(Duration.ofMinutes(30));
+   }
+@@ -65,4 +66,21 @@ class AppPropertiesTest {
+     assertThat(accessService.isOwner(42L)).isTrue();
+     assertThat(accessService.isAllowed(43L)).isFalse();
+   }
++
++  @Test
++  void aNonPositiveDownloadSizeIsRefused() {
++    for (DataSize size : new DataSize[] {null, DataSize.ofBytes(0), DataSize.ofBytes(-1)}) {
++      assertThatThrownBy(() ->
++              new AppProperties.Jobs(
++                  Path.of("w"),
++                  Duration.ofHours(3),
++                  size,
++                  Duration.ofHours(1),
++                  Duration.ofMinutes(30),
++                  Duration.ofMinutes(30),
++                  Duration.ofMinutes(1)))
++          .isInstanceOf(IllegalArgumentException.class)
++          .hasMessage("MAX_DOWNLOAD_SIZE must be a positive size");
++    }
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/config/JobConfigTest.java b/src/test/java/com/video2podcast/config/JobConfigTest.java
+index 9036763..88378c4 100644
+--- a/src/test/java/com/video2podcast/config/JobConfigTest.java
++++ b/src/test/java/com/video2podcast/config/JobConfigTest.java
+@@ -29,6 +29,7 @@ import org.springframework.beans.factory.InitializingBean;
+ import org.springframework.beans.factory.config.BeanPostProcessor;
+ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+ import org.springframework.scheduling.annotation.EnableScheduling;
++import org.springframework.util.unit.DataSize;
+ 
+ class JobConfigTest {
+ 
+@@ -43,8 +44,8 @@ class JobConfigTest {
+         new AppProperties.Jobs(
+             dir,
+             Duration.ofHours(3),
++            DataSize.ofGigabytes(2),
+             Duration.ofHours(1),
+-            Duration.ofMinutes(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(1)),
+diff --git a/src/test/java/com/video2podcast/config/MediaConfigTest.java b/src/test/java/com/video2podcast/config/MediaConfigTest.java
+index 7408f71..0d170ee 100644
+--- a/src/test/java/com/video2podcast/config/MediaConfigTest.java
++++ b/src/test/java/com/video2podcast/config/MediaConfigTest.java
+@@ -13,6 +13,7 @@ import java.nio.file.Path;
+ import java.time.Duration;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
++import org.springframework.util.unit.DataSize;
+ 
+ class MediaConfigTest {
+ 
+@@ -25,8 +26,8 @@ class MediaConfigTest {
+         new AppProperties.Jobs(
+             Path.of("w"),
+             Duration.ofHours(3),
++            DataSize.ofGigabytes(2),
+             Duration.ofHours(1),
+-            Duration.ofMinutes(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(1)),
+@@ -54,7 +55,7 @@ class MediaConfigTest {
+ 
+   @Test
+   void aSuppliedProcessRunnerReplacesTheRealOne() {
+-    ProcessRunner fake = (args, timeout) -> new ProcessResult(0, "", "");
++    ProcessRunner fake = (args, timeout, watchdog) -> new ProcessResult(0, "", "");
+     new ApplicationContextRunner()
+         .withBean(AppProperties.class, MediaConfigTest::props)
+         .withBean(ProcessRunner.class, () -> fake)
+diff --git a/src/test/java/com/video2podcast/config/PipelineConfigTest.java b/src/test/java/com/video2podcast/config/PipelineConfigTest.java
+index 360c0d6..1bdac67 100644
+--- a/src/test/java/com/video2podcast/config/PipelineConfigTest.java
++++ b/src/test/java/com/video2podcast/config/PipelineConfigTest.java
+@@ -29,6 +29,7 @@ import java.time.Clock;
+ import java.time.Duration;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
++import org.springframework.util.unit.DataSize;
+ 
+ class PipelineConfigTest {
+ 
+@@ -41,8 +42,8 @@ class PipelineConfigTest {
+         new AppProperties.Jobs(
+             Path.of("w"),
+             Duration.ofHours(3),
++            DataSize.ofGigabytes(2),
+             Duration.ofHours(1),
+-            Duration.ofMinutes(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(1)),
+diff --git a/src/test/java/com/video2podcast/config/TelegramConfigTest.java b/src/test/java/com/video2podcast/config/TelegramConfigTest.java
+index b77e150..1fa127c 100644
+--- a/src/test/java/com/video2podcast/config/TelegramConfigTest.java
++++ b/src/test/java/com/video2podcast/config/TelegramConfigTest.java
+@@ -17,6 +17,7 @@ import java.time.Duration;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.boot.ApplicationRunner;
+ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
++import org.springframework.util.unit.DataSize;
+ 
+ class TelegramConfigTest {
+ 
+@@ -29,8 +30,8 @@ class TelegramConfigTest {
+         new AppProperties.Jobs(
+             Path.of("w"),
+             Duration.ofHours(3),
++            DataSize.ofGigabytes(2),
+             Duration.ofHours(1),
+-            Duration.ofMinutes(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(1)),
+diff --git a/src/test/java/com/video2podcast/job/JobFailureTest.java b/src/test/java/com/video2podcast/job/JobFailureTest.java
+index 8974f3b..9982f65 100644
+--- a/src/test/java/com/video2podcast/job/JobFailureTest.java
++++ b/src/test/java/com/video2podcast/job/JobFailureTest.java
+@@ -128,4 +128,24 @@ class JobFailureTest {
+     assertThat(JobFailure.of(JobFailure.Kind.UNSUPPORTED_LANGUAGE).getMessage())
+         .isEqualTo("Only English and Russian videos are supported.");
+   }
++
++  @Test
++  void tooLargeNamesTheLimitInItsLargestExactUnit() {
++    String[][] cases = {
++      {"2GB", "2 GB"},
++      {"1MB", "1 MB"},
++      {"1536MB", "1536 MB"},
++      {"1048576B", "1 MB"},
++      {"2KB", "2 KB"},
++      {"1000B", "1000 bytes"},
++      {"1023KB", "1023 KB"},
++    };
++    for (String[] c : cases) {
++      JobFailure failure = JobFailure.tooLarge(org.springframework.util.unit.DataSize.parse(c[0]));
++      assertThat(failure.kind()).isEqualTo(JobFailure.Kind.TOO_LARGE);
++      assertThat(failure).hasMessage("The video file is larger than " + c[1] + ".");
++      assertThat(failure.isServiceOutage()).isFalse();
++    }
++    assertThat(JobFailure.of(JobFailure.Kind.TOO_LARGE)).hasMessage("The video file is too large.");
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/job/PipelineServiceTest.java b/src/test/java/com/video2podcast/job/PipelineServiceTest.java
+index 29a5693..5e865ea 100644
+--- a/src/test/java/com/video2podcast/job/PipelineServiceTest.java
++++ b/src/test/java/com/video2podcast/job/PipelineServiceTest.java
+@@ -12,6 +12,7 @@ import static org.mockito.Mockito.when;
+ 
+ import com.video2podcast.bot.TelegramGatewayException;
+ import com.video2podcast.config.AppProperties;
++import com.video2podcast.media.DownloadedMedia;
+ import com.video2podcast.media.FfmpegRunner;
+ import com.video2podcast.media.VideoMetadata;
+ import com.video2podcast.media.YtDlpClient;
+@@ -31,6 +32,7 @@ import java.util.function.UnaryOperator;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.io.TempDir;
++import org.springframework.util.unit.DataSize;
+ 
+ class PipelineServiceTest {
+ 
+@@ -42,8 +44,8 @@ class PipelineServiceTest {
+       new AppProperties.Jobs(
+           Path.of("w"),
+           Duration.ofHours(3),
++          DataSize.ofGigabytes(2),
+           RETENTION,
+-          Duration.ofMinutes(1),
+           Duration.ofMinutes(30),
+           Duration.ofMinutes(20),
+           Duration.ofMinutes(1));
+@@ -118,12 +120,11 @@ class PipelineServiceTest {
+     Path wav = dir.resolve("audio.wav");
+     List<Path> chunks =
+         List.of(dir.resolve("chunks/chunk-000.wav"), dir.resolve("chunks/chunk-001.wav"));
+-    when(ytDlp.fetchMetadata(URL)).thenReturn(new VideoMetadata("A talk", Duration.ofSeconds(300)));
+-    when(ytDlp.downloadAudio(URL, dir))
++    when(ytDlp.download(URL, dir))
+         .thenAnswer(call -> {
+           events.add("download");
+           Files.writeString(source, "audio");
+-          return source;
++          return new DownloadedMedia(new VideoMetadata("A talk", Duration.ofSeconds(300)), source);
+         });
+     when(ffmpeg.toWav(source, dir)).thenReturn(wav);
+     when(ffmpeg.split(wav, dir)).thenReturn(chunks);
+@@ -214,10 +215,10 @@ class PipelineServiceTest {
+     doAnswer(
+             call -> {
+               Files.writeString(mp4, "video");
+-              return mp4;
++              return new DownloadedMedia(new VideoMetadata("A talk", Duration.ofSeconds(300)), mp4);
+             })
+         .when(ytDlp)
+-        .downloadAudio(URL, dir);
++        .download(URL, dir);
+     when(ffmpeg.toWav(mp4, dir)).thenReturn(dir.resolve("audio.wav"));
+ 
+     pipeline.run(REQUEST, progress);
+@@ -229,7 +230,7 @@ class PipelineServiceTest {
+   @Test
+   void aJobFailureIsRethrownUnchangedAndTheDirectoryIsDeleted() {
+     JobFailure failure = JobFailure.of(JobFailure.Kind.PRIVATE);
+-    when(ytDlp.fetchMetadata(URL)).thenThrow(failure);
++    org.mockito.Mockito.doThrow(failure).when(ytDlp).download(URL, dir);
+ 
+     assertThatThrownBy(() -> pipeline.run(REQUEST, progress)).isSameAs(failure);
+ 
+@@ -292,7 +293,7 @@ class PipelineServiceTest {
+             failure -> assertThat(failure.kind()).isEqualTo(JobFailure.Kind.FAILED));
+ 
+     assertThat(events).isEmpty();
+-    verify(ytDlp, never()).fetchMetadata(any());
++    verify(ytDlp, never()).download(any(), any());
+   }
+ 
+   @Test
+@@ -375,7 +376,7 @@ class PipelineServiceTest {
+   @Test
+   void aDeletionErrorDoesNotReplaceTheOriginalFailure() {
+     JobFailure failure = JobFailure.of(JobFailure.Kind.TIMEOUT);
+-    when(ytDlp.fetchMetadata(URL)).thenThrow(failure);
++    org.mockito.Mockito.doThrow(failure).when(ytDlp).download(URL, dir);
+     JobStore stubborn = mock(JobStore.class);
+     when(stubborn.directory(JOB_ID)).thenReturn(dir);
+     doAnswer(
+@@ -402,8 +403,7 @@ class PipelineServiceTest {
+ 
+     assertThat(events).isEmpty();
+     assertThat(dir).doesNotExist();
+-    verify(ytDlp, never()).fetchMetadata(any());
+-    verify(ytDlp, never()).downloadAudio(any(), any());
++    verify(ytDlp, never()).download(any(), any());
+   }
+ 
+   @Test
+diff --git a/src/test/java/com/video2podcast/media/AudioPreparerTest.java b/src/test/java/com/video2podcast/media/AudioPreparerTest.java
+index 5bef800..9568b15 100644
+--- a/src/test/java/com/video2podcast/media/AudioPreparerTest.java
++++ b/src/test/java/com/video2podcast/media/AudioPreparerTest.java
+@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.io.TempDir;
+ import org.junit.jupiter.params.ParameterizedTest;
+ import org.junit.jupiter.params.provider.CsvSource;
++import org.springframework.util.unit.DataSize;
+ 
+ class AudioPreparerTest {
+ 
+@@ -27,8 +28,8 @@ class AudioPreparerTest {
+       new AppProperties.Jobs(
+           Path.of("w"),
+           Duration.ofHours(3),
++          DataSize.ofGigabytes(2),
+           Duration.ofHours(1),
+-          Duration.ofMinutes(1),
+           Duration.ofMinutes(30),
+           Duration.ofMinutes(20),
+           Duration.ofMinutes(1));
+diff --git a/src/test/java/com/video2podcast/media/DefaultProcessRunnerTest.java b/src/test/java/com/video2podcast/media/DefaultProcessRunnerTest.java
+index d08fee9..de588c6 100644
+--- a/src/test/java/com/video2podcast/media/DefaultProcessRunnerTest.java
++++ b/src/test/java/com/video2podcast/media/DefaultProcessRunnerTest.java
+@@ -272,4 +272,71 @@ class DefaultProcessRunnerTest {
+   private static void release(ListAppender<ILoggingEvent> appender) {
+     ((Logger) LoggerFactory.getLogger(DefaultProcessRunner.class)).detachAppender(appender);
+   }
++
++  @Test
++  void aWatchdogFailureKillsTheProcessAndIsThrown() {
++    long start = System.nanoTime();
++    JobFailure stop = JobFailure.tooLarge(org.springframework.util.unit.DataSize.ofMegabytes(1));
++    java.util.concurrent.atomic.AtomicInteger calls =
++        new java.util.concurrent.atomic.AtomicInteger();
++
++    assertThatThrownBy(() ->
++            runner.run(
++                sh("sleep 30"),
++                Duration.ofSeconds(60),
++                () -> calls.incrementAndGet() >= 2 ? stop : null))
++        .isSameAs(stop);
++
++    assertThat(calls).hasValue(2);
++    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(10));
++  }
++
++  @Test
++  void aWatchdogThatThrowsStopsTheRunAsFailed() {
++    assertThatThrownBy(() ->
++            runner.run(
++                sh("sleep 30"),
++                Duration.ofSeconds(60),
++                () -> {
++                  throw new IllegalStateException("broken");
++                }))
++        .isInstanceOfSatisfying(JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.FAILED));
++  }
++
++  @Test
++  void theWatchdogIsNotAskedAfterTheProcessEnded() {
++    java.util.concurrent.atomic.AtomicInteger calls =
++        new java.util.concurrent.atomic.AtomicInteger();
++
++    ProcessResult result =
++        runner.run(
++            sh("echo done"),
++            Duration.ofSeconds(10),
++            () -> {
++              calls.incrementAndGet();
++              return null;
++            });
++
++    assertThat(result.stdout()).isEqualTo("done\n");
++    assertThat(calls).hasValueLessThanOrEqualTo(1);
++  }
++
++  @Test
++  void aSlowProcessIsWatchedAboutEveryQuarterSecondAndStillTimesOut() {
++    java.util.concurrent.atomic.AtomicInteger calls =
++        new java.util.concurrent.atomic.AtomicInteger();
++
++    assertThatThrownBy(() ->
++            runner.run(
++                sh("sleep 30"),
++                Duration.ofSeconds(1),
++                () -> {
++                  calls.incrementAndGet();
++                  return null;
++                }))
++        .isInstanceOfSatisfying(
++            JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.TIMEOUT));
++
++    assertThat(calls.get()).isBetween(2, 5);
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/media/FakeProcessRunner.java b/src/test/java/com/video2podcast/media/FakeProcessRunner.java
+index a8181a4..00d8fde 100644
+--- a/src/test/java/com/video2podcast/media/FakeProcessRunner.java
++++ b/src/test/java/com/video2podcast/media/FakeProcessRunner.java
+@@ -1,15 +1,18 @@
+ package com.video2podcast.media;
+ 
++import com.video2podcast.job.JobFailure;
+ import java.time.Duration;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.function.BiFunction;
++import java.util.function.Supplier;
+ 
+ /** Records every call and answers with whatever the test supplied. */
+-final class FakeProcessRunner implements ProcessRunner {
++class FakeProcessRunner implements ProcessRunner {
+ 
+   final List<List<String>> calls = new ArrayList<>();
+   final List<Duration> timeouts = new ArrayList<>();
++  final List<Supplier<JobFailure>> watchdogs = new ArrayList<>();
+   private final BiFunction<List<String>, Duration, ProcessResult> answer;
+ 
+   FakeProcessRunner(BiFunction<List<String>, Duration, ProcessResult> answer) {
+@@ -21,9 +24,10 @@ final class FakeProcessRunner implements ProcessRunner {
+   }
+ 
+   @Override
+-  public ProcessResult run(List<String> args, Duration timeout) {
++  public ProcessResult run(List<String> args, Duration timeout, Supplier<JobFailure> watchdog) {
+     calls.add(args);
+     timeouts.add(timeout);
++    watchdogs.add(watchdog);
+     return answer.apply(args, timeout);
+   }
+ }
+diff --git a/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java b/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java
+index 884eadf..c459516 100644
+--- a/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java
++++ b/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java
+@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.io.TempDir;
+ import org.junit.jupiter.params.ParameterizedTest;
+ import org.junit.jupiter.params.provider.ValueSource;
++import org.springframework.util.unit.DataSize;
+ 
+ class FfmpegRunnerTest {
+ 
+@@ -24,8 +25,8 @@ class FfmpegRunnerTest {
+       new AppProperties.Jobs(
+           Path.of("w"),
+           Duration.ofHours(3),
++          DataSize.ofGigabytes(2),
+           Duration.ofHours(1),
+-          Duration.ofMinutes(1),
+           Duration.ofMinutes(30),
+           Duration.ofMinutes(20),
+           Duration.ofMinutes(1));
+diff --git a/src/test/java/com/video2podcast/media/YtDlpClientTest.java b/src/test/java/com/video2podcast/media/YtDlpClientTest.java
+index 88672d4..08187b2 100644
+--- a/src/test/java/com/video2podcast/media/YtDlpClientTest.java
++++ b/src/test/java/com/video2podcast/media/YtDlpClientTest.java
+@@ -24,6 +24,7 @@ import org.junit.jupiter.api.AfterEach;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.io.TempDir;
++import org.springframework.util.unit.DataSize;
+ 
+ class YtDlpClientTest {
+ 
+@@ -33,8 +34,8 @@ class YtDlpClientTest {
+       new AppProperties.Jobs(
+           Path.of("w"),
+           Duration.ofHours(3),
++          DataSize.ofGigabytes(2),
+           Duration.ofHours(1),
+-          Duration.ofMinutes(1),
+           Duration.ofMinutes(30),
+           Duration.ofMinutes(20),
+           Duration.ofMinutes(1));
+@@ -133,99 +134,112 @@ class YtDlpClientTest {
+     }
+   }
+ 
+-  @Test
+-  void metadataCommandAndResult() {
+-    FakeProcessRunner runner = FakeProcessRunner.returning(ok("{\"title\":\"T\",\"duration\":61}"));
+-
+-    VideoMetadata meta = client(runner).fetchMetadata(URL);
+-
+-    assertThat(meta).isEqualTo(new VideoMetadata("T", Duration.ofSeconds(61)));
+-    List<String> args = runner.calls.get(0);
+-    assertThat(args.subList(0, 8))
+-        .containsExactly(
+-            "yt-dlp",
+-            "--no-playlist",
+-            "--playlist-items",
+-            "1",
+-            "--no-warnings",
+-            "--skip-download",
+-            "--print",
+-            "%(.{title,duration,is_live,_type,playlist_index})j");
+-    assertThat(args.subList(8, 12))
+-        .containsExactly("--downloader", "native", "--hls-prefer-native", "--proxy");
+-    assertThat(args.get(12)).matches("http://egress:[0-9a-f]{32}@127\\.0\\.0\\.1:" + proxy.port());
+-    assertThat(args.subList(13, args.size())).containsExactly("--", URL);
+-    assertThat(runner.timeouts.get(0)).isEqualTo(Duration.ofMinutes(1));
++  private static String meta(String json) {
++    return "yt-dlp info line\nv2p-meta " + json + "\nanother info line\n";
+   }
+ 
+-  /**
+-   * Real yt-dlp 2026.10.26 output for a playlist-only link, see tasks/TD7/comms/dev-evidence.md.
+-   */
+-  @Test
+-  void anEntryOfAPlaylistOnlyLinkIsUnsupported() {
+-    FakeProcessRunner runner =
+-        FakeProcessRunner.returning(
+-            ok("{\"title\": \"T\", \"duration\": 234, \"is_live\": false, \"playlist_index\": 1}"));
++  private static final String GOOD = meta("{\"title\":\"T\",\"duration\":61}");
+ 
+-    assertKind(() -> client(runner).fetchMetadata(URL), Kind.UNSUPPORTED);
++  /** A run that prints {@code stdout} and leaves a finished {@code source.m4a} in dir. */
++  private FakeProcessRunner writing(String stdout) {
++    return new FakeProcessRunner((args, timeout) -> {
++      touch(dir.resolve("source.m4a"));
++      return ok(stdout);
++    });
+   }
+ 
+-  @Test
+-  void aNullPlaylistIndexCountsAsACollectionEntryToo() {
+-    FakeProcessRunner runner =
+-        FakeProcessRunner.returning(
+-            ok("{\"title\": \"T\", \"duration\": 5, \"playlist_index\": null}"));
+-
+-    assertKind(() -> client(runner).fetchMetadata(URL), Kind.UNSUPPORTED);
++  private DownloadedMedia download(FakeProcessRunner runner) {
++    return client(runner).download(URL, dir);
+   }
+ 
+-  /** A real 156 s video answers a full {@code --dump-single-json} with 11.7 MB. */
+-  @Test
+-  void metadataOfAVideoWhoseFullJsonIsOverTheOutputLimitIsStillRead() {
+-    FakeProcessRunner runner =
+-        new FakeProcessRunner((args, timeout) ->
+-            args.contains("--dump-single-json")
+-                ? ok("x".repeat(DefaultProcessRunner.MAX_OUTPUT_BYTES + 1))
+-                : ok("{\"title\": \"T\", \"duration\": 156, \"is_live\": false}"));
+-
+-    VideoMetadata meta = client(runner).fetchMetadata(URL);
+-
+-    assertThat(meta).isEqualTo(new VideoMetadata("T", Duration.ofSeconds(156)));
++  private static String sizeLine(long actual, long limit) {
++    return "[download] File is larger than max-filesize ("
++        + actual
++        + " bytes > "
++        + limit
++        + " bytes). Aborting.\n";
+   }
+ 
+-  private static final AppProperties.Jobs TWO_HOURS =
+-      new AppProperties.Jobs(
+-          Path.of("w"),
+-          Duration.ofHours(2),
+-          Duration.ofHours(1),
+-          Duration.ofSeconds(7),
+-          Duration.ofSeconds(11),
+-          Duration.ofSeconds(13),
+-          Duration.ofMinutes(1));
++  private void assertNoSourceFiles() {
++    try (var files = Files.list(dir)) {
++      assertThat(files.map(f -> f.getFileName().toString()).filter(n -> n.startsWith("source.")))
++          .isEmpty();
++    } catch (IOException e) {
++      throw new UncheckedIOException(e);
++    }
++  }
+ 
+   @Test
+-  void configuredLimitAndTimeoutsAreUsed() {
+-    FakeProcessRunner at = FakeProcessRunner.returning(ok("{\"title\":\"T\",\"duration\":7200}"));
+-    YtDlpClient client = clientWith(at, TWO_HOURS);
+-    assertThat(client.fetchMetadata(URL).duration()).isEqualTo(Duration.ofHours(2));
+-    assertThat(at.timeouts).containsExactly(Duration.ofSeconds(7));
++  void oneRunWithTheWholeCommandAndTheResult() {
++    FakeProcessRunner runner = writing(GOOD);
+ 
+-    FakeProcessRunner over = FakeProcessRunner.returning(ok("{\"title\":\"T\",\"duration\":7201}"));
+-    assertThatThrownBy(() -> clientWith(over, TWO_HOURS).fetchMetadata(URL))
++    DownloadedMedia media = download(runner);
++
++    assertThat(media.metadata()).isEqualTo(new VideoMetadata("T", Duration.ofSeconds(61)));
++    assertThat(media.source()).isEqualTo(dir.resolve("source.m4a"));
++    assertThat(runner.calls).hasSize(1);
++    List<String> args = runner.calls.get(0);
++    String protocols = "[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']";
++    assertThat(args.subList(0, 22))
++        .containsExactly(
++            "yt-dlp",
++            "--no-playlist",
++            "--playlist-items",
++            "1",
++            "--no-warnings",
++            "--no-simulate",
++            "--no-quiet",
++            "--no-progress",
++            "--print",
++            "pre_process:v2p-meta %(.{title,duration,is_live,_type,playlist_index})j",
++            "--print",
++            "playlist:v2p-playlist %(.{_type})j",
++            "-f",
++            "bestaudio[ext=m4a]" + protocols + "/bestaudio" + protocols + "/best" + protocols,
++            "--match-filters",
++            "!is_live & duration>0 & duration<=10800 & !playlist_index",
++            "--max-filesize",
++            "2147483648",
++            "-o",
++            dir + "/source.%(ext)s",
++            "--downloader",
++            "native");
++    assertThat(args.subList(22, 24)).containsExactly("--hls-prefer-native", "--proxy");
++    assertThat(args.get(24)).matches("http://egress:[0-9a-f]{32}@127\\.0\\.0\\.1:" + proxy.port());
++    assertThat(args.subList(25, args.size())).containsExactly("--", URL);
++    assertThat(args).doesNotContain("--skip-download");
++    assertThat(runner.timeouts).containsExactly(Duration.ofMinutes(30));
++  }
++
++  @Test
++  void configuredLimitsAreUsed() {
++    AppProperties.Jobs jobs =
++        new AppProperties.Jobs(
++            Path.of("w"),
++            Duration.ofHours(2),
++            DataSize.ofBytes(1_048_576),
++            Duration.ofHours(1),
++            Duration.ofSeconds(11),
++            Duration.ofSeconds(13),
++            Duration.ofMinutes(1));
++    FakeProcessRunner at = writing(meta("{\"title\":\"T\",\"duration\":7200}"));
++
++    DownloadedMedia media = clientWith(at, jobs).download(URL, dir);
++
++    assertThat(media.metadata().duration()).isEqualTo(Duration.ofHours(2));
++    assertThat(at.timeouts).containsExactly(Duration.ofSeconds(11));
++    List<String> args = at.calls.get(0);
++    assertThat(args.get(args.indexOf("--max-filesize") + 1)).isEqualTo("1048576");
++    assertThat(args.get(args.indexOf("--match-filters") + 1)).contains("duration<=7200 ");
++
++    FakeProcessRunner over = writing(meta("{\"title\":\"T\",\"duration\":7201}"));
++    assertThatThrownBy(() -> clientWith(over, jobs).download(URL, dir))
+         .isInstanceOfSatisfying(
+             JobFailure.class,
+             f -> {
+               assertThat(f.kind()).isEqualTo(Kind.TOO_LONG);
+               assertThat(f).hasMessage("The video is longer than 2 hours.");
+             });
+-
+-    FakeProcessRunner download =
+-        new FakeProcessRunner((args, timeout) -> {
+-          touch(dir.resolve("source.m4a"));
+-          return ok("");
+-        });
+-    clientWith(download, TWO_HOURS).downloadAudio(URL, dir);
+-    assertThat(download.timeouts).containsExactly(Duration.ofSeconds(11));
+   }
+ 
+   @Test
+@@ -235,20 +249,16 @@ class YtDlpClientTest {
+     FakeProcessRunner runner =
+         new FakeProcessRunner((args, timeout) -> {
+           touch(spaced.resolve("source.m4a"));
+-          return ok("{\"title\":\"T\",\"duration\":5}");
++          return ok(GOOD);
+         });
+-    YtDlpClient client = client(runner);
+ 
+-    client.fetchMetadata(url);
+-    client.downloadAudio(url, spaced);
++    client(runner).download(url, spaced);
+ 
+-    for (List<String> args : runner.calls) {
+-      assertThat(args.get(args.size() - 1)).isEqualTo(url);
+-      assertThat(args.get(args.size() - 2)).isEqualTo("--");
+-      assertThat(args.stream().filter(a -> a.contains("$(id)"))).hasSize(1);
+-    }
+-    List<String> download = runner.calls.get(1);
+-    assertThat(download.get(download.indexOf("-o") + 1))
++    List<String> args = runner.calls.get(0);
++    assertThat(args.get(args.size() - 1)).isEqualTo(url);
++    assertThat(args.get(args.size() - 2)).isEqualTo("--");
++    assertThat(args.stream().filter(a -> a.contains("$(id)"))).hasSize(1);
++    assertThat(args.get(args.indexOf("-o") + 1))
+         .isEqualTo(spaced + "/source.%(ext)s")
+         .contains("my job dir");
+   }
+@@ -256,28 +266,20 @@ class YtDlpClientTest {
+   @Test
+   void invalidUrlStartsNoProcess() {
+     FakeProcessRunner runner = FakeProcessRunner.returning(ok("{}"));
+-    assertKind(() -> client(runner).fetchMetadata("http://internal.test/x"), Kind.UNSUPPORTED);
+-    assertKind(() -> client(runner).downloadAudio("http://internal.test/x", dir), Kind.UNSUPPORTED);
+-    assertKind(() -> client(runner).fetchMetadata("http://localhost/x"), Kind.UNSUPPORTED);
+-    assertKind(() -> client(runner).downloadAudio("http://localhost/x", dir), Kind.UNSUPPORTED);
++    assertKind(() -> client(runner).download("http://internal.test/x", dir), Kind.UNSUPPORTED);
++    assertKind(() -> client(runner).download("http://localhost/x", dir), Kind.UNSUPPORTED);
+     assertThat(runner.calls).isEmpty();
+   }
+ 
+   @Test
+   void durationRoundsUpAndLimitIsInclusive() {
+     assertThat(
+-            client(FakeProcessRunner.returning(ok("{\"title\":\"T\",\"duration\":10800}")))
+-                .fetchMetadata(URL)
+-                .duration())
++            download(writing(meta("{\"title\":\"T\",\"duration\":10800}"))).metadata().duration())
+         .isEqualTo(Duration.ofHours(3));
+-    assertThat(
+-            client(FakeProcessRunner.returning(ok("{\"title\":\"T\",\"duration\":59.2}")))
+-                .fetchMetadata(URL)
+-                .duration())
++    assertThat(download(writing(meta("{\"title\":\"T\",\"duration\":59.2}"))).metadata().duration())
+         .isEqualTo(Duration.ofSeconds(60));
+-    FakeProcessRunner tooLong =
+-        FakeProcessRunner.returning(ok("{\"title\":\"T\",\"duration\":10800.1}"));
+-    assertThatThrownBy(() -> client(tooLong).fetchMetadata(URL))
++    FakeProcessRunner tooLong = writing(meta("{\"title\":\"T\",\"duration\":10800.1}"));
++    assertThatThrownBy(() -> download(tooLong))
+         .isInstanceOfSatisfying(
+             JobFailure.class,
+             f -> {
+@@ -286,11 +288,25 @@ class YtDlpClientTest {
+             });
+   }
+ 
++  @Test
++  void aVideoSkippedByTheFilterGivesTheReasonFromItsMetadata() {
++    for (int exit : new int[] {0, 1}) {
++      FakeProcessRunner runner =
++          FakeProcessRunner.returning(
++              new ProcessResult(exit, meta("{\"title\":\"T\",\"duration\":11000}"), ""));
++      assertThatThrownBy(() -> download(runner))
++          .isInstanceOfSatisfying(
++              JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.TOO_LONG));
++    }
++  }
++
+   @Test
+   void badMetadata() {
+     String[] unsupported = {
+       "{\"_type\":\"playlist\",\"title\":\"T\",\"duration\":5}",
+       "{\"_type\":\"multi_video\",\"title\":\"T\",\"duration\":5}",
++      "{\"title\": \"T\", \"duration\": 234, \"is_live\": false, \"playlist_index\": 1}",
++      "{\"title\":\"T\",\"duration\":5,\"playlist_index\":null}",
+       "{\"title\":\"T\"}",
+       "{\"title\":\"T\",\"duration\":null}",
+       "{\"title\":\"T\",\"duration\":\"5\"}",
+@@ -299,8 +315,8 @@ class YtDlpClientTest {
+       "{\"title\":\"T\",\"duration\":5,\"is_live\":true}",
+     };
+     for (String json : unsupported) {
+-      assertKind(
+-          () -> client(FakeProcessRunner.returning(ok(json))).fetchMetadata(URL), Kind.UNSUPPORTED);
++      assertKind(() -> download(writing(meta(json))), Kind.UNSUPPORTED);
++      assertNoSourceFiles();
+     }
+     String[] failed = {
+       "",
+@@ -312,31 +328,58 @@ class YtDlpClientTest {
+       "{\"title\":\"T\",\"duration\":5} trailing",
+     };
+     for (String json : failed) {
+-      assertKind(
+-          () -> client(FakeProcessRunner.returning(ok(json))).fetchMetadata(URL), Kind.FAILED);
++      assertKind(() -> download(writing(meta(json))), Kind.FAILED);
++      assertNoSourceFiles();
++    }
++  }
++
++  /** Real yt-dlp 2026.10.26, local XSPF playlist: exit 0, no file, no v2p-meta line. */
++  @Test
++  void aPlaylistOnlyLinkIsUnsupportedFromItsPlaylistLine() {
++    String stdout =
++        "[download] First talk does not pass filter (!playlist_index), skipping ..\n"
++            + "v2p-playlist {\"_type\": \"playlist\"}\n";
++    for (int exit : new int[] {0, 1}) {
++      FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(exit, stdout, ""));
++      assertThatThrownBy(() -> download(runner))
++          .isInstanceOfSatisfying(
++              JobFailure.class,
++              f -> {
++                assertThat(f.kind()).isEqualTo(Kind.UNSUPPORTED);
++                assertThat(f).hasMessage("This link is not a supported video.");
++              });
+     }
+   }
+ 
+   @Test
+   void liveStreamHasItsOwnMessage() {
+-    FakeProcessRunner runner =
+-        FakeProcessRunner.returning(ok("{\"title\":\"T\",\"is_live\":true,\"duration\":5}"));
+-    assertThatThrownBy(() -> client(runner).fetchMetadata(URL))
+-        .hasMessage("Live streams are not supported.");
++    FakeProcessRunner runner = writing(meta("{\"title\":\"T\",\"is_live\":true,\"duration\":5}"));
++    assertThatThrownBy(() -> download(runner)).hasMessage("Live streams are not supported.");
+   }
+ 
+   @Test
+   void liveFalseIsFine() {
+-    FakeProcessRunner runner =
+-        FakeProcessRunner.returning(ok("{\"title\":\"T\",\"is_live\":false,\"duration\":5}"));
+-    assertThat(client(runner).fetchMetadata(URL).duration()).isEqualTo(Duration.ofSeconds(5));
++    FakeProcessRunner runner = writing(meta("{\"title\":\"T\",\"is_live\":false,\"duration\":5}"));
++    assertThat(download(runner).metadata().duration()).isEqualTo(Duration.ofSeconds(5));
++  }
++
++  @Test
++  void onlyTheTaggedLineIsMetadata() {
++    FakeProcessRunner bare = writing("{\"title\":\"T\",\"duration\":5}\n");
++    assertKind(() -> download(bare), Kind.FAILED);
++
++    FakeProcessRunner two =
++        writing(
++            meta("{\"title\":\"First\",\"duration\":5}")
++                + meta("{\"title\":\"Second\",\"duration\":6}"));
++    assertThat(download(two).metadata().title()).isEqualTo("First");
+   }
+ 
+   @Test
+-  void nonZeroExitIsClassifiedAndHidesStderr() {
++  void noMetadataAndNonZeroExitIsClassifiedFromStderr() {
+     String secret = "ERROR: Private video at /secret/path";
+     FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", secret));
+-    assertThatThrownBy(() -> client(runner).fetchMetadata(URL))
++    assertThatThrownBy(() -> download(runner))
+         .isInstanceOfSatisfying(
+             JobFailure.class,
+             f -> {
+@@ -345,90 +388,49 @@ class YtDlpClientTest {
+             });
+     FakeProcessRunner unsupported =
+         FakeProcessRunner.returning(new ProcessResult(1, "", "Unsupported URL: x"));
+-    assertKind(() -> client(unsupported).fetchMetadata(URL), Kind.UNSUPPORTED);
++    assertKind(() -> download(unsupported), Kind.UNSUPPORTED);
+     FakeProcessRunner other = FakeProcessRunner.returning(new ProcessResult(2, "", null));
+-    assertKind(() -> client(other).fetchMetadata(URL), Kind.FAILED);
++    assertKind(() -> download(other), Kind.FAILED);
++    FakeProcessRunner silent = FakeProcessRunner.returning(ok(""));
++    assertKind(() -> download(silent), Kind.FAILED);
+   }
+ 
+   @Test
+-  void timeoutFromRunnerPropagates() {
++  void validMetadataAndNonZeroExitIsClassifiedFromStderrAndCleaned() {
+     FakeProcessRunner runner =
+         new FakeProcessRunner((args, timeout) -> {
+-          throw JobFailure.of(Kind.TIMEOUT);
++          touch(dir.resolve("source.m4a.part"));
++          return new ProcessResult(1, GOOD, "ERROR: Sign in to confirm");
+         });
+-    assertKind(() -> client(runner).fetchMetadata(URL), Kind.TIMEOUT);
++
++    assertKind(() -> download(runner), Kind.PRIVATE);
++
++    assertNoSourceFiles();
+   }
+ 
+   @Test
+-  void downloadTimeoutPropagatesUnchanged() {
++  void timeoutFromRunnerPropagatesAndRemovesTheFiles() {
+     touch(dir.resolve("source.m4a"));
+     FakeProcessRunner runner =
+         new FakeProcessRunner((args, timeout) -> {
++          touch(dir.resolve("source.m4a.part"));
+           throw JobFailure.of(Kind.TIMEOUT);
+         });
+ 
+-    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.TIMEOUT);
++    assertKind(() -> download(runner), Kind.TIMEOUT);
+ 
+-    assertThat(dir.resolve("source.m4a")).doesNotExist();
++    assertNoSourceFiles();
+   }
+ 
+   @Test
+   void warningsOnStderrDoNotFailAnExitZeroRun() {
+-    FakeProcessRunner runner =
+-        FakeProcessRunner.returning(
+-            new ProcessResult(
+-                0,
+-                "{\"title\":\"T\",\"duration\":61}",
+-                "WARNING: private playlist skipped, sign in for more"));
+-
+-    assertThat(client(runner).fetchMetadata(URL))
+-        .isEqualTo(new VideoMetadata("T", Duration.ofSeconds(61)));
+-  }
+-
+-  @Test
+-  void downloadWithPrivateWordInStderrStillSucceedsOnExitZero() {
+     FakeProcessRunner runner =
+         new FakeProcessRunner((args, timeout) -> {
+           touch(dir.resolve("source.m4a"));
+-          return new ProcessResult(0, "", "members-only extras are private");
+-        });
+-
+-    assertThat(client(runner).downloadAudio(URL, dir)).isEqualTo(dir.resolve("source.m4a"));
+-  }
+-
+-  @Test
+-  void downloadCommandAndResult() {
+-    Path source = dir.resolve("source.m4a");
+-    FakeProcessRunner runner =
+-        new FakeProcessRunner((args, timeout) -> {
+-          touch(source);
+-          return ok("");
++          return new ProcessResult(0, GOOD, "members-only extras are private");
+         });
+ 
+-    Path result = client(runner).downloadAudio(URL, dir);
+-
+-    assertThat(result).isEqualTo(source);
+-    List<String> args = runner.calls.get(0);
+-    String protocols = "[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']";
+-    assertThat(args.subList(0, 13))
+-        .containsExactly(
+-            "yt-dlp",
+-            "--no-playlist",
+-            "--playlist-items",
+-            "1",
+-            "--no-warnings",
+-            "-f",
+-            "bestaudio[ext=m4a]" + protocols + "/bestaudio" + protocols + "/best" + protocols,
+-            "--match-filter",
+-            "!is_live",
+-            "-o",
+-            dir + "/source.%(ext)s",
+-            "--downloader",
+-            "native");
+-    assertThat(args.subList(13, 15)).containsExactly("--hls-prefer-native", "--proxy");
+-    assertThat(args.get(15)).startsWith("http://egress:").endsWith(":" + proxy.port());
+-    assertThat(args.subList(16, args.size())).containsExactly("--", URL);
+-    assertThat(runner.timeouts.get(0)).isEqualTo(Duration.ofMinutes(30));
++    assertThat(download(runner).source()).isEqualTo(dir.resolve("source.m4a"));
+   }
+ 
+   @Test
+@@ -437,12 +439,12 @@ class YtDlpClientTest {
+     FakeProcessRunner runner =
+         new FakeProcessRunner((args, timeout) -> {
+           touch(odd.resolve("source.webm"));
+-          return ok("");
++          return ok(GOOD);
+         });
+ 
+-    Path result = client(runner).downloadAudio(URL, odd);
++    DownloadedMedia result = client(runner).download(URL, odd);
+ 
+-    assertThat(result).isEqualTo(odd.resolve("source.webm"));
++    assertThat(result.source()).isEqualTo(odd.resolve("source.webm"));
+     List<String> args = runner.calls.get(0);
+     assertThat(args.get(args.indexOf("-o") + 1)).isEqualTo(dir + "/a%%b%%(x)s/source.%(ext)s");
+   }
+@@ -453,109 +455,238 @@ class YtDlpClientTest {
+     touch(dir.resolve("source.webm.part"));
+     touch(dir.resolve("source.m4a.ytdl"));
+     touch(dir.resolve("audio.wav"));
+-    FakeProcessRunner runner = FakeProcessRunner.returning(ok(""));
++    FakeProcessRunner runner = FakeProcessRunner.returning(ok(GOOD));
+ 
+-    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.FAILED);
++    assertKind(() -> download(runner), Kind.FAILED);
+ 
+-    assertThat(dir.resolve("source.m4a")).doesNotExist();
+-    assertThat(dir.resolve("source.webm.part")).doesNotExist();
+-    assertThat(dir.resolve("source.m4a.ytdl")).doesNotExist();
++    assertNoSourceFiles();
+     assertThat(dir.resolve("audio.wav")).exists();
+   }
+ 
+   @Test
+-  void partialFilesDoNotCountAsSuccess() {
++  void noCompletedSourceWithoutTheSizeLineIsFailed() {
++    String[][] cases = {
++      {}, {"source.webm.part", "source.webm.ytdl"}, {"source.m4a", "source.webm"}
++    };
++    for (String[] files : cases) {
++      FakeProcessRunner runner =
++          new FakeProcessRunner((args, timeout) -> {
++            for (String file : files) {
++              touch(dir.resolve(file));
++            }
++            return ok(GOOD);
++          });
++      assertKind(() -> download(runner), Kind.FAILED);
++      assertNoSourceFiles();
++    }
++  }
++
++  @Test
++  void anEmptySourceIsNoCompletedSource() {
+     FakeProcessRunner runner =
+         new FakeProcessRunner((args, timeout) -> {
+-          touch(dir.resolve("source.webm.part"));
+-          touch(dir.resolve("source.webm.ytdl"));
+-          return ok("");
++          try {
++            Files.createFile(dir.resolve("source.m4a"));
++          } catch (IOException e) {
++            throw new UncheckedIOException(e);
++          }
++          return ok(GOOD);
+         });
+-    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.FAILED);
++    assertKind(() -> download(runner), Kind.FAILED);
++    assertNoSourceFiles();
+   }
+ 
+   @Test
+-  void moreThanOneSourceIsFailed() {
++  void aKnownOversizedSourceIsRefusedFromTheSizeLine() {
+     FakeProcessRunner runner =
+-        new FakeProcessRunner((args, timeout) -> {
+-          touch(dir.resolve("source.m4a"));
+-          touch(dir.resolve("source.webm"));
+-          return ok("");
+-        });
+-    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.FAILED);
++        FakeProcessRunner.returning(ok(GOOD + sizeLine(2147483649L, 2147483648L)));
++
++    assertThatThrownBy(() -> download(runner))
++        .isInstanceOfSatisfying(
++            JobFailure.class,
++            f -> {
++              assertThat(f.kind()).isEqualTo(Kind.TOO_LARGE);
++              assertThat(f).hasMessage("The video file is larger than 2 GB.");
++              assertThat(f.isServiceOutage()).isFalse();
++            });
+   }
+ 
+   @Test
+-  void downloadNonZeroExitIsClassified() {
+-    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", "sign in"));
+-    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.PRIVATE);
++  void theSizeLineCountsOnlyWhenItsSizeIsAboveTheLimit() {
++    String[] notRefusals = {
++      sizeLine(2147483648L, 2147483648L),
++      sizeLine(5, 2147483648L),
++      "[download] File is larger than max-filesize (abc bytes > 1 bytes). Aborting.\n",
++      "something [download] File is larger than max-filesize (2147483649 bytes > 2147483648 bytes). Aborting.\n",
++      "[download] File is larger than max-filesize (2147483649 bytes > 2147483648 bytes).\n",
++    };
++    for (String line : notRefusals) {
++      FakeProcessRunner runner = FakeProcessRunner.returning(ok(GOOD + line));
++      assertKind(() -> download(runner), Kind.FAILED);
++    }
+   }
+ 
+   @Test
+-  void missingJobDirIsFailed() {
+-    FakeProcessRunner runner = FakeProcessRunner.returning(ok(""));
+-    assertKind(() -> client(runner).downloadAudio(URL, dir.resolve("nope")), Kind.FAILED);
+-    assertThat(runner.calls).isEmpty();
++  void aSizeLineWithAFinishedSourceDoesNotRefuseIt() {
++    FakeProcessRunner runner = writing(GOOD + sizeLine(2147483649L, 2147483648L));
++    assertThat(download(runner).source()).isEqualTo(dir.resolve("source.m4a"));
+   }
+ 
+   @Test
+-  void bothCallsPinTheDownloaderAndUseOneFreshLeaseEach() {
++  void aSourceExactlyAtTheLimitPassesAndOneByteMoreIsRefused() throws IOException {
++    AppProperties.Jobs jobs =
++        new AppProperties.Jobs(
++            Path.of("w"),
++            Duration.ofHours(3),
++            DataSize.ofBytes(10),
++            Duration.ofHours(1),
++            Duration.ofMinutes(30),
++            Duration.ofMinutes(20),
++            Duration.ofMinutes(1));
++    for (int size : new int[] {9, 10}) {
++      FakeProcessRunner ok = bytesRunner(size);
++      assertThat(clientWith(ok, jobs).download(URL, dir).source()).exists();
++    }
++    FakeProcessRunner over = bytesRunner(11);
++
++    assertThatThrownBy(() -> clientWith(over, jobs).download(URL, dir))
++        .isInstanceOfSatisfying(
++            JobFailure.class,
++            f -> {
++              assertThat(f.kind()).isEqualTo(Kind.TOO_LARGE);
++              assertThat(f).hasMessage("The video file is larger than 10 bytes.");
++            });
++    assertNoSourceFiles();
++  }
++
++  private FakeProcessRunner bytesRunner(int size) {
++    return new FakeProcessRunner((args, timeout) -> {
++      try {
++        Files.write(dir.resolve("source.m4a"), new byte[size]);
++      } catch (IOException e) {
++        throw new UncheckedIOException(e);
++      }
++      return ok(GOOD);
++    });
++  }
++
++  @Test
++  void theWatchdogSumsEverySourceFileAndFailsOnlyAboveTheLimit() throws IOException {
++    AppProperties.Jobs jobs =
++        new AppProperties.Jobs(
++            Path.of("w"),
++            Duration.ofHours(3),
++            DataSize.ofBytes(10),
++            Duration.ofHours(1),
++            Duration.ofMinutes(30),
++            Duration.ofMinutes(20),
++            Duration.ofMinutes(1));
++    List<JobFailure> seen = new java.util.ArrayList<>();
++    FakeProcessRunner runner =
++        new FakeProcessRunner(
++            (args, timeout) -> {
++              throw new IllegalStateException("replaced below");
++            }) {
++          @Override
++          public ProcessResult run(
++              List<String> args, Duration timeout, java.util.function.Supplier<JobFailure> dog) {
++            try {
++              seen.add(dog.get());
++              Files.write(dir.resolve("source.m4a.part"), new byte[6]);
++              seen.add(dog.get());
++              Files.write(dir.resolve("source.m4a.part-Frag3"), new byte[4]);
++              seen.add(dog.get());
++              Files.write(dir.resolve("source.m4a.ytdl"), new byte[1]);
++              Files.write(dir.resolve("audio.wav"), new byte[100]);
++              seen.add(dog.get());
++            } catch (IOException e) {
++              throw new UncheckedIOException(e);
++            }
++            throw seen.get(3);
++          }
++        };
++
++    assertThatThrownBy(() -> clientWith(runner, jobs).download(URL, dir))
++        .isInstanceOfSatisfying(
++            JobFailure.class,
++            f -> assertThat(f.getMessage()).isEqualTo("The video file is larger than 10 bytes."));
++
++    assertThat(seen.subList(0, 3)).containsOnlyNulls();
++    assertThat(seen.get(3).kind()).isEqualTo(Kind.TOO_LARGE);
++    assertNoSourceFiles();
++    assertThat(dir.resolve("audio.wav")).exists();
++  }
++
++  @Test
++  void aWatchdogFailureLeavesNoFilesAndIsNotAnOutage() {
+     FakeProcessRunner runner =
+         new FakeProcessRunner((args, timeout) -> {
+-          touch(dir.resolve("source.m4a"));
+-          return ok("{\"title\":\"T\",\"duration\":5}");
++          touch(dir.resolve("source.m4a.part"));
++          throw JobFailure.tooLarge(DataSize.ofMegabytes(1));
+         });
+-    YtDlpClient client = client(runner);
+ 
+-    client.fetchMetadata(URL);
+-    client.downloadAudio(URL, dir);
++    assertKind(() -> download(runner), Kind.TOO_LARGE);
+ 
+-    for (List<String> args : runner.calls) {
+-      int at = args.indexOf("--downloader");
+-      assertThat(args.subList(at, at + 3))
+-          .containsExactly("--downloader", "native", "--hls-prefer-native");
+-      assertThat(args.indexOf("--proxy")).isEqualTo(args.size() - 4);
+-    }
+-    assertThat(runner.calls.get(0).get(runner.calls.get(0).indexOf("--proxy") + 1))
+-        .isNotEqualTo(runner.calls.get(1).get(runner.calls.get(1).indexOf("--proxy") + 1));
++    assertNoSourceFiles();
+   }
+ 
+   @Test
+-  void theLeaseIsClosedAfterTheRun() {
++  void bothFilesystemQuirksCountAsZero() {
++    // a missing job directory is a failed call and starts nothing
++    FakeProcessRunner runner = FakeProcessRunner.returning(ok(GOOD));
++    assertKind(() -> client(runner).download(URL, dir.resolve("nope")), Kind.FAILED);
++    assertThat(runner.calls).isEmpty();
++  }
++
++  @Test
++  void theLeaseIsOneFreshOnePerRunAndClosedAfterIt() {
+     List<String> seen = new java.util.ArrayList<>();
+     FakeProcessRunner runner =
+         new FakeProcessRunner((args, timeout) -> {
+           seen.add(args.get(args.indexOf("--proxy") + 1));
+-          return ok("{\"title\":\"T\",\"duration\":5}");
++          touch(dir.resolve("source.m4a"));
++          return ok(GOOD);
+         });
+ 
+-    client(runner).fetchMetadata(URL);
++    client(runner).download(URL, dir);
++    client(runner).download(URL, dir);
+ 
++    assertThat(seen.get(0)).isNotEqualTo(seen.get(1));
+     assertThat(connectThroughProxy(List.of("--proxy", seen.get(0)), "public.test:443"))
+         .contains("407");
+   }
+ 
+   @Test
+-  void aBlockedConnectionEndsMetadataAsUnsupportedWhateverTheExitCode() {
++  void aBlockedConnectionIsUnsupportedWhateverTheExitCodeAndRemovesEverySourceFile() {
++    touch(dir.resolve("audio.wav"));
+     for (int exit : new int[] {0, 1}) {
+       FakeProcessRunner runner =
+           new FakeProcessRunner((args, timeout) -> {
++            touch(dir.resolve("source.m4a"));
++            touch(dir.resolve("source.webm.part"));
++            touch(dir.resolve("source.m4a.ytdl"));
+             assertThat(connectThroughProxy(args, "internal.test:443")).contains("403");
+-            return new ProcessResult(exit, "{\"title\":\"T\",\"duration\":5}", "ERROR: boom");
++            return new ProcessResult(exit, GOOD, "ERROR: boom");
+           });
+-      assertKind(() -> client(runner).fetchMetadata(URL), Kind.UNSUPPORTED);
++
++      assertKind(() -> download(runner), Kind.UNSUPPORTED);
++
++      assertNoSourceFiles();
++      assertThat(dir.resolve("audio.wav")).exists();
+     }
+   }
+ 
+   @Test
+-  void aBlockedConnectionBeatsARunnerFailure() {
+-    for (Kind kind : new Kind[] {Kind.TIMEOUT, Kind.FAILED}) {
++  void aBlockedConnectionBeatsARunnerFailureAndAWatchdogFailure() {
++    for (Kind kind : new Kind[] {Kind.TIMEOUT, Kind.FAILED, Kind.TOO_LARGE}) {
+       FakeProcessRunner runner =
+           new FakeProcessRunner((args, timeout) -> {
++            touch(dir.resolve("source.m4a.part"));
+             connectThroughProxy(args, "internal.test:443");
+             throw JobFailure.of(kind);
+           });
+-      assertKind(() -> client(runner).fetchMetadata(URL), Kind.UNSUPPORTED);
++      assertKind(() -> download(runner), Kind.UNSUPPORTED);
++      assertNoSourceFiles();
+     }
+   }
+ 
+@@ -567,46 +698,10 @@ class YtDlpClientTest {
+             assertThat(connectThroughProxy(args, "dead.test:443")).contains("502");
+             throw JobFailure.of(kind);
+           });
+-      assertKind(() -> client(runner).fetchMetadata(URL), kind);
++      assertKind(() -> download(runner), kind);
+     }
+   }
+ 
+-  @Test
+-  void aBlockedDownloadRemovesEverySourceFileAndKeepsOthers() {
+-    touch(dir.resolve("audio.wav"));
+-    for (int exit : new int[] {0, 1}) {
+-      FakeProcessRunner runner =
+-          new FakeProcessRunner((args, timeout) -> {
+-            touch(dir.resolve("source.m4a"));
+-            touch(dir.resolve("source.webm.part"));
+-            touch(dir.resolve("source.m4a.ytdl"));
+-            connectThroughProxy(args, "internal.test:443");
+-            return new ProcessResult(exit, "", "");
+-          });
+-
+-      assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.UNSUPPORTED);
+-
+-      assertThat(dir.resolve("source.m4a")).doesNotExist();
+-      assertThat(dir.resolve("source.webm.part")).doesNotExist();
+-      assertThat(dir.resolve("source.m4a.ytdl")).doesNotExist();
+-      assertThat(dir.resolve("audio.wav")).exists();
+-    }
+-  }
+-
+-  @Test
+-  void aBlockedDownloadThatThenTimesOutLeavesNoFile() {
+-    FakeProcessRunner runner =
+-        new FakeProcessRunner((args, timeout) -> {
+-          touch(dir.resolve("source.m4a.part"));
+-          connectThroughProxy(args, "internal.test:443");
+-          throw JobFailure.of(Kind.TIMEOUT);
+-        });
+-
+-    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.UNSUPPORTED);
+-
+-    assertThat(dir.resolve("source.m4a.part")).doesNotExist();
+-  }
+-
+   @Test
+   void aBlockIsUnsupportedEvenWhenTheFilesCannotBeRemoved() {
+     Path jobDir = dir.resolve("job");
+@@ -626,7 +721,7 @@ class YtDlpClientTest {
+       throw new UncheckedIOException(e);
+     }
+ 
+-    assertKind(() -> client(runner).downloadAudio(URL, jobDir), Kind.UNSUPPORTED);
++    assertKind(() -> client(runner).download(URL, jobDir), Kind.UNSUPPORTED);
+   }
+ 
+   @Test
+@@ -634,8 +729,7 @@ class YtDlpClientTest {
+     proxy.close();
+     FakeProcessRunner runner = FakeProcessRunner.returning(ok("{}"));
+ 
+-    assertKind(() -> client(runner).fetchMetadata(URL), Kind.FAILED);
+-    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.FAILED);
++    assertKind(() -> download(runner), Kind.FAILED);
+ 
+     assertThat(runner.calls).isEmpty();
+   }
+@@ -644,27 +738,11 @@ class YtDlpClientTest {
+   void aNameThatDoesNotResolveIsLeftToYtDlp() {
+     FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(2, "", ""));
+ 
+-    assertKind(() -> client(runner).fetchMetadata("https://dead.test/x"), Kind.FAILED);
++    assertKind(() -> client(runner).download("https://dead.test/x", dir), Kind.FAILED);
+ 
+     assertThat(runner.calls).hasSize(1);
+   }
+ 
+-  @Test
+-  void aBlockedDownloadLeavesNoFileEvenWhenTheRunnerSucceedsAfterWriting() {
+-    FakeProcessRunner runner =
+-        new FakeProcessRunner((args, timeout) -> {
+-          touch(dir.resolve("source.m4a"));
+-          connectThroughProxy(args, "internal.test:443");
+-          return ok("");
+-        });
+-    assertKind(() -> client(runner).downloadAudio(URL, dir), Kind.UNSUPPORTED);
+-    try (var files = Files.list(dir)) {
+-      assertThat(files).isEmpty();
+-    } catch (IOException e) {
+-      throw new UncheckedIOException(e);
+-    }
+-  }
+-
+   // ---- what reaches the log (TD15) ----
+ 
+   private static final String SECRET_URL = "https://example.com/v?token=abc";
+@@ -708,20 +786,10 @@ class YtDlpClientTest {
+           + " WARNING: redirect to <url> ERROR: [youtube] <id>: Video unavailable (<url> ";
+ 
+   @Test
+-  void aFailedMetadataCallLogsOneMaskedLine() {
+-    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", noisyStderr()));
+-
+-    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.FAILED);
+-
+-    assertThat(log.messages()).containsExactly(EXPECTED_LINE);
+-    assertNoSecretInLog();
+-  }
+-
+-  @Test
+-  void aFailedDownloadLogsOneMaskedLine() {
++  void aFailedRunLogsOneMaskedLine() {
+     FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", noisyStderr()));
+ 
+-    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.FAILED);
++    assertKind(() -> client(runner).download(SECRET_URL, dir), Kind.FAILED);
+ 
+     assertThat(log.messages()).containsExactly(EXPECTED_LINE);
+     assertNoSecretInLog();
+@@ -733,35 +801,26 @@ class YtDlpClientTest {
+         FakeProcessRunner.returning(
+             new ProcessResult(1, "", "ERROR: Unable to open https://x.example/private-videos"));
+ 
+-    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.PRIVATE);
++    assertKind(() -> client(runner).download(SECRET_URL, dir), Kind.PRIVATE);
+ 
+     assertThat(log.messages()).containsExactly("yt-dlp exited with 1: ERROR: Unable to open <url>");
+     assertNoSecretInLog();
+   }
+ 
+   @Test
+-  void aTimeoutLogsNothingFromTheClient() {
+-    FakeProcessRunner runner =
+-        new FakeProcessRunner((args, timeout) -> {
+-          throw JobFailure.of(Kind.TIMEOUT);
+-        });
+-
+-    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.TIMEOUT);
+-    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.TIMEOUT);
+-
+-    assertThat(log.events()).isEmpty();
+-    assertNoSecretInLog();
+-  }
+-
+-  @Test
+-  void aRunnerFailureLogsNothingFromTheClient() {
+-    FakeProcessRunner runner =
+-        new FakeProcessRunner((args, timeout) -> {
+-          throw JobFailure.of(Kind.FAILED, new IOException("Cannot run program \"yt-dlp\""));
+-        });
+-
+-    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.FAILED);
+-    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.FAILED);
++  void aTimeoutAndARunnerFailureLogNothingFromTheClient() {
++    for (JobFailure failure :
++        new JobFailure[] {
++          JobFailure.of(Kind.TIMEOUT),
++          JobFailure.of(Kind.FAILED, new IOException("Cannot run program \"yt-dlp\""))
++        }) {
++      FakeProcessRunner runner =
++          new FakeProcessRunner((args, timeout) -> {
++            throw failure;
++          });
++      assertThatThrownBy(() -> client(runner).download(SECRET_URL, dir))
++          .isInstanceOf(JobFailure.class);
++    }
+ 
+     assertThat(log.events()).isEmpty();
+     assertNoSecretInLog();
+@@ -775,7 +834,7 @@ class YtDlpClientTest {
+           return new ProcessResult(1, "", noisyStderr());
+         });
+ 
+-    assertKind(() -> client(runner).downloadAudio(SECRET_URL, dir), Kind.UNSUPPORTED);
++    assertKind(() -> client(runner).download(SECRET_URL, dir), Kind.UNSUPPORTED);
+ 
+     assertThat(log.messages()).hasSize(1);
+     assertThat(log.messages().get(0)).startsWith("egress blocked: range=").contains("port=443");
+@@ -802,18 +861,17 @@ class YtDlpClientTest {
+           return ok("");
+         });
+ 
+-    assertKind(() -> client(runner).downloadAudio(SECRET_URL, jobDir), Kind.UNSUPPORTED);
++    assertKind(() -> client(runner).download(SECRET_URL, jobDir), Kind.UNSUPPORTED);
+ 
+-    assertThat(log.messages()).contains("Could not remove the files of a blocked download");
++    assertThat(log.messages()).contains("Could not remove the files of a download");
+     assertNoSecretInLog();
+   }
+ 
+   @Test
+   void metadataThatIsNotJsonLogsOnlyTheExceptionClass() {
+-    for (String stdout :
+-        new String[] {SECRET_URL, "not json", "{\"title\":\"T\",\"duration\":5} " + SECRET_URL}) {
+-      FakeProcessRunner runner = FakeProcessRunner.returning(ok(stdout));
+-      assertThatThrownBy(() -> client(runner).fetchMetadata(SECRET_URL))
++    for (String text : new String[] {SECRET_URL, "not json", "{\"title\":\"T\"} " + SECRET_URL}) {
++      FakeProcessRunner runner = writing(meta(text));
++      assertThatThrownBy(() -> client(runner).download(SECRET_URL, dir))
+           .isInstanceOfSatisfying(
+               JobFailure.class,
+               f -> {
+@@ -831,9 +889,9 @@ class YtDlpClientTest {
+ 
+   @Test
+   void metadataThatParsesButIsNotAnObjectLogsNothing() {
+-    for (String stdout : new String[] {"[1]", ""}) {
+-      FakeProcessRunner runner = FakeProcessRunner.returning(ok(stdout));
+-      assertThatThrownBy(() -> client(runner).fetchMetadata(SECRET_URL))
++    for (String text : new String[] {"[1]", ""}) {
++      FakeProcessRunner runner = writing(meta(text));
++      assertThatThrownBy(() -> client(runner).download(SECRET_URL, dir))
+           .isInstanceOfSatisfying(
+               JobFailure.class,
+               f -> {
+@@ -848,10 +906,12 @@ class YtDlpClientTest {
+   @Test
+   void aSuccessfulRunLogsNothingWhateverStderrHolds() {
+     FakeProcessRunner runner =
+-        FakeProcessRunner.returning(
+-            new ProcessResult(0, "{\"title\":\"T\",\"duration\":5}", noisyStderr()));
++        new FakeProcessRunner((args, timeout) -> {
++          touch(dir.resolve("source.m4a"));
++          return new ProcessResult(0, GOOD, noisyStderr());
++        });
+ 
+-    client(runner).fetchMetadata(SECRET_URL);
++    client(runner).download(SECRET_URL, dir);
+ 
+     assertThat(log.events()).isEmpty();
+   }
+@@ -860,7 +920,7 @@ class YtDlpClientTest {
+   void aNullStderrOnFailureLogsAnEmptyText() {
+     FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(2, "", null));
+ 
+-    assertKind(() -> client(runner).fetchMetadata(SECRET_URL), Kind.FAILED);
++    assertKind(() -> client(runner).download(SECRET_URL, dir), Kind.FAILED);
+ 
+     assertThat(log.messages()).containsExactly("yt-dlp exited with 2: ");
+   }

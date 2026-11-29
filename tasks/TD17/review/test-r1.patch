@@ -1,0 +1,1582 @@
+diff --git a/src/it/java/com/video2podcast/functional/AudioSupport.java b/src/it/java/com/video2podcast/functional/AudioSupport.java
+index 0063870..dce19df 100644
+--- a/src/it/java/com/video2podcast/functional/AudioSupport.java
++++ b/src/it/java/com/video2podcast/functional/AudioSupport.java
+@@ -162,7 +162,8 @@ final class AudioSupport implements AutoCloseable {
+     return PipelineWorld.json(r.stdout());
+   }
+ 
+-  ProcessResult run(List<String> original, Duration timeout) {
++  ProcessResult run(
++      List<String> original, Duration timeout, java.util.function.Supplier<JobFailure> watchdog) {
+     try {
+       var args = new ArrayList<>(original);
+       if (args.getFirst().equals("yt-dlp")) {
+@@ -192,14 +193,14 @@ final class AudioSupport implements AutoCloseable {
+             resize(out, firstSize);
+           } else {
+             // Following a forced overflow, generate the successful second output with real ffmpeg.
+-            ProcessResult result = new DefaultProcessRunner().run(args, timeout);
++            ProcessResult result = new DefaultProcessRunner().run(args, timeout, watchdog);
+             if (result.exitCode() == 0) encodedBytes = Files.readAllBytes(out);
+             return result;
+           }
+           return new ProcessResult(0, "", "");
+         }
+       }
+-      return new DefaultProcessRunner().run(args, timeout);
++      return new DefaultProcessRunner().run(args, timeout, watchdog);
+     } catch (java.io.IOException e) {
+       throw new IllegalStateException(e);
+     }
+diff --git a/src/it/java/com/video2podcast/functional/BoundedDownloadSteps.java b/src/it/java/com/video2podcast/functional/BoundedDownloadSteps.java
+new file mode 100644
+index 0000000..96f8131
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/BoundedDownloadSteps.java
+@@ -0,0 +1,395 @@
++package com.video2podcast.functional;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.awaitility.Awaitility.await;
++
++import io.cucumber.java.en.*;
++import java.nio.file.*;
++import java.time.*;
++import java.util.*;
++
++/** TD17 observable Telegram, process, upstream HTTP and file assertions. */
++public class BoundedDownloadSteps {
++  final PipelineWorld w;
++
++  public BoundedDownloadSteps(PipelineWorld w) {
++    this.w = w;
++  }
++
++  BoundedDownloadSupport support() {
++    if (w.bounded == null) w.bounded = new BoundedDownloadSupport(w);
++    return w.bounded;
++  }
++
++  BoundedMediaServer media() throws Exception {
++    if (support().media == null) support().media = new BoundedMediaServer(w);
++    return support().media;
++  }
++
++  List<List<String>> acquisitions() {
++    return w.commands.stream()
++        .filter(c -> c.getFirst().equals("yt-dlp") && c.getLast().equals(w.lastUrl))
++        .toList();
++  }
++
++  List<String> command() {
++    w.finishOne();
++    assertThat(acquisitions()).hasSize(1);
++    return acquisitions().getFirst();
++  }
++
++  @Given("^(MAX_DOWNLOAD_SIZE|DOWNLOAD_TIMEOUT) is \"([^\"]+)\"$")
++  public void configuration(String key, String value) {
++    w.prop(
++        "app.jobs." + (key.equals("MAX_DOWNLOAD_SIZE") ? "max-download-size" : "download-timeout"),
++        value);
++  }
++
++  @Given("MAX_DOWNLOAD_SIZE is not overridden")
++  public void defaults() {
++    assertThat(w.properties).doesNotContainKey("app.jobs.max-download-size");
++  }
++
++  @Given("a stale METADATA_TIMEOUT environment value is {string}")
++  public void stale(String value) {
++    assertThat(w.context).isNull();
++    w.environment.put("METADATA_TIMEOUT", value);
++  }
++
++  @Given("the single yt-dlp mock reports a deadline expiry before printing metadata")
++  public void deadline() {
++    w.fake = true;
++    w.failStage = "acquisition";
++    w.timeout = true;
++  }
++
++  @Given("the single yt-dlp mock exits with code 1 and stderr {string}")
++  public void failure(String stderr) {
++    w.fake = true;
++    w.failStage = "acquisition";
++    w.stderr = stderr;
++  }
++
++  @Given("^the single yt-dlp mock exits with code 0 and metadata (.+) without a completed source$")
++  public void metadata(String json) {
++    w.fake = true;
++    w.metadata = json;
++    w.missing = "no files";
++  }
++
++  @Given(
++      "the single yt-dlp mock prints metadata with title {string} and duration {double} seconds and skips media with exit code 0")
++  public void skip(String title, double seconds) {
++    metadata(PipelineWorld.stringify(Map.of("title", title, "duration", seconds)));
++  }
++
++  @Given(
++      "the single yt-dlp mock reports an exact source size of {long} bytes and a max-filesize refusal with exit code 0")
++  public void known(long bytes) {
++    support().exactRefusal = bytes;
++  }
++
++  @Given(
++      "^the single yt-dlp mock writes one completed source of (\\d+) bytes with valid 300 second metadata(?: immediately before exit)?$")
++  public void completed(long bytes) {
++    support().sourceBytes = bytes;
++  }
++
++  @Given(
++      "^the single yt-dlp mock prints valid 300 second metadata and exits with code 0 leaving (.+) without a size-refusal marker$")
++  public void files(String files) {
++    support().files = files;
++  }
++
++  @Given("^the local media page exposes (.+) with a separately observable media payload URL$")
++  public void ineligible(String metadata) throws Exception {
++    media().ineligible(metadata);
++  }
++
++  @Given("the local media page offers only combined video with sound with exact size {long} bytes")
++  public void knownVideo(long bytes) throws Exception {
++    media().known(bytes);
++  }
++
++  @Given("^the local media page offers a finite 300 second (.+) with no exact total size$")
++  public void unknown(String source) throws Exception {
++    media().unknown(source, 300, 4194304);
++  }
++
++  @Given(
++      "its media HTTP mock sends more than {long} source bytes and holds the remaining response open")
++  public void hold(long limit) throws Exception {
++    assertThat(limit).isEqualTo(1048576);
++    media().holdPayload = true;
++  }
++
++  @Given(
++      "the local media page offers a finite 30 second audio recording of {long} bytes without an exact total size")
++  public void small(long bytes) throws Exception {
++    media().unknown("audio-only chunked HTTP recording", 30, bytes);
++  }
++
++  @Given("the local media page estimates {long} bytes for a finite 300 second fragmented source")
++  public void underestimate(long bytes) throws Exception {
++    assertThat(bytes).isEqualTo(524288);
++    media().unknown("fragmented HLS recording", 300, 4194304);
++    // HLS bandwidth is an estimate, not an exact byte length.
++    var data = support().media.assets.remove("/finite.m3u8");
++    support().media.assets.put("/segments.m3u8", data);
++    support()
++        .media
++        .assets
++        .put(
++            "/finite.m3u8",
++            new BoundedMediaServer.Asset(
++                ("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=13981,CODECS=\"mp4a.40.2\"\nhttp://media.example/segments.m3u8\n")
++                    .getBytes(java.nio.charset.StandardCharsets.UTF_8),
++                "application/vnd.apple.mpegurl",
++                false));
++  }
++
++  @Then("the yt-dlp mock records exactly one invocation for this submission")
++  public void one() {
++    command();
++  }
++
++  @Then("that invocation enables downloading and prints title and duration metadata")
++  public void downloading() {
++    var c = command();
++    assertThat(c)
++        .contains("--no-simulate", "--no-quiet", "--no-progress")
++        .doesNotContain("--skip-download");
++    assertThat(c).containsSubsequence("--print", "playlist:v2p-playlist %(.{_type})j");
++    assertThat(c.get(c.indexOf("--print") + 1))
++        .startsWith("pre_process:v2p-meta ")
++        .contains("title", "duration");
++  }
++
++  @Then("that invocation uses the guarded egress proxy")
++  public void proxy() {
++    assertThat(command().get(command().indexOf("--proxy") + 1)).startsWith("http://egress:");
++  }
++
++  @Then(
++      "that invocation uses the guarded egress proxy and the existing protocol-restricted audio format preference")
++  public void guardedFormat() {
++    proxy();
++    new MediaAssertionSteps(w).formatSelector("bestaudio[ext=m4a]/bestaudio/best");
++  }
++
++  @Then("that invocation records {string}")
++  public void argument(String flag) {
++    assertThat(command()).contains(flag);
++  }
++
++  @Then("that invocation contains a pre-download duration guard for {string}")
++  public void guard(String duration) {
++    var c = command();
++    assertThat(c)
++        .containsSubsequence(
++            "--match-filters",
++            "!is_live & duration>0 & duration<="
++                + Duration.parse(duration).toSeconds()
++                + " & !playlist_index");
++  }
++
++  @Then(
++      "that invocation contains pre-download guards for live streams, positive available duration and playlist entries")
++  public void eligibility() {
++    var c = command();
++    assertThat(c.get(c.indexOf("--match-filters") + 1))
++        .contains("!is_live", "duration>0", "!playlist_index");
++  }
++
++  @Then("the yt-dlp mock records a maximum file size of {long} bytes in its only invocation")
++  public void maxSize(long bytes) {
++    assertThat(command()).containsSubsequence("--max-filesize", Long.toString(bytes));
++  }
++
++  @Then(
++      "the single yt-dlp invocation prints tagged valid metadata and stdout line {string} without a completed source file")
++  public void evidence(String line) {
++    command();
++    assertThat(support().lastResult.stdout()).startsWith("v2p-meta {").contains(line);
++    assertThat(w.dirs()).isEmpty();
++  }
++
++  @Then("the yt-dlp mock records exactly one invocation with deadline {string} for this submission")
++  public void oneDeadline(String duration) {
++    var c = command();
++    assertThat(w.processTimeouts.get(w.commands.indexOf(c))).isEqualTo(Duration.parse(duration));
++  }
++
++  public void success() {
++    assertThat(w.finishOne().text()).isEqualTo("Done.");
++    assertThat(w.calls("sendMessage"))
++        .anyMatch(e -> e.nanos() >= w.lastUpdateNanos && e.text().startsWith("Queued:"));
++    new PipelineAssertionSteps(w).buttons("Download audio", "Download transcript");
++  }
++
++  @Then("this submission's job.json records title {string} and durationSeconds {long}")
++  public void persisted(String title, long duration) {
++    assertThat(w.record().path("title").asText()).isEqualTo(title);
++    assertThat(w.record().path("durationSeconds").asLong()).isEqualTo(duration);
++  }
++
++  @Then("exactly one completed source file exists for this submission")
++  public void source() throws Exception {
++    w.finishOne();
++    try (var paths = Files.list(w.publishedDir())) {
++      assertThat(paths.filter(p -> p.getFileName().toString().startsWith("source.")).toList())
++          .hasSize(1);
++    }
++  }
++
++  @Then("no working directory for the oversized submission remains")
++  public void cleanup() {
++    w.finishOne();
++    assertThat(w.dirs()).allMatch(p -> p.equals(support().retainedDir));
++    if (support().media != null && support().media.holdPayload) support().media.assertHeld();
++  }
++
++  @Then("this submission produces no ffmpeg, Whisper inference or Ollama chat request")
++  public void noDownstream() {
++    w.finishOne();
++    assertThat(w.commands).noneMatch(c -> c.getFirst().equals("ffmpeg"));
++    assertThat(w.service("whisper")).isEmpty();
++    assertThat(w.service("ollama")).isEmpty();
++  }
++
++  public void noSummary() {
++    w.finishOne();
++    assertThat(w.summaries()).isEmpty();
++  }
++
++  @Then(
++      "this size failure offers no retry button and creates no deferred entry for this submission")
++  public void terminal() {
++    w.finishOne();
++    support().noDeferredForSubmission();
++    assertThat(w.calls("sendMessage").stream().filter(e -> e.nanos() >= w.lastUpdateNanos))
++        .noneMatch(e -> e.json().has("reply_markup"));
++  }
++
++  @Then("the Telegram reply contains neither the actual size {string} nor raw yt-dlp output")
++  public void safe(String number) {
++    assertThat(w.calls("sendMessage").stream().map(PipelineWorld.Event::text))
++        .noneMatch(s -> s.contains(number) || s.contains("[download]") || s.contains("v2p-meta"));
++  }
++
++  @Then("the local media HTTP mock receives no request for the media payload")
++  public void noPayloadRequest() throws Exception {
++    w.finishOne();
++    assertThat(media().requests).noneMatch(s -> s.endsWith(" " + support().media.payload));
++  }
++
++  @Then("the local media HTTP mock has sent no media payload bytes for this submission")
++  public void noPayloadBytes() throws Exception {
++    w.finishOne();
++    assertThat(media().payloadBytes.get()).isZero();
++  }
++
++  @Then("the bot replies with {string} while the remaining media response is still held")
++  public void stoppedHeld(String reply) {
++    await()
++        .atMost(Duration.ofSeconds(15))
++        .untilAsserted(() -> {
++          assertThat(w.calls("sendMessage").stream().map(PipelineWorld.Event::text))
++              .contains(reply);
++        });
++    support().media.assertHeld();
++  }
++
++  @Then("that refusal arrives before the configured download deadline")
++  public void beforeDeadline() {
++    var reply =
++        w.calls("sendMessage").stream()
++            .filter(e -> e.text().equals("The video file is larger than 1 MB."))
++            .findFirst()
++            .orElseThrow();
++    assertThat(reply.nanos() - w.lastUpdateNanos).isLessThan(Duration.ofSeconds(20).toNanos());
++  }
++
++  @Then("the downloader process and its children have stopped")
++  public void stopped() {
++    w.finishOne();
++    assertThat(w.toolProcesses)
++        .as("observed actual downloader processes during watchdog polling")
++        .isNotEmpty();
++    PipelineWorld.until(() -> assertThat(w.toolProcesses).noneMatch(ProcessHandle::isAlive));
++  }
++
++  public void retained() throws Exception {
++    support().seedRetained();
++  }
++
++  public void secondUser() {
++    assertThat(w.user).isEqualTo(202);
++  }
++
++  public void snapshots() throws Exception {
++    support().snapshot();
++  }
++
++  @Given("an unrelated deferred entry has been recorded")
++  public void deferred() throws Exception {
++    support().seedDeferred();
++  }
++
++  @Given(
++      "user 202's first download writes source partial and fragment files whose total exceeds {long} bytes while the process is still running")
++  public void growth(long limit) {
++    assertThat(limit).isEqualTo(1048576);
++    support().growing = true;
++  }
++
++  public void sendSecond(String url) {
++    w.send(url);
++  }
++
++  @Then("user 202 receives {string}")
++  public void secondReply(String reply) {
++    w.finishOne();
++    assertThat(w.calls("sendMessage"))
++        .anyMatch(e -> e.text().equals(reply) && e.json().path("chat_id").asLong() == 202);
++  }
++
++  public void unchanged() throws Exception {
++    for (var entry : support().retained.entrySet())
++      assertThat(Files.readAllBytes(entry.getKey())).isEqualTo(entry.getValue());
++  }
++
++  @Then("the unrelated deferred entry matches its snapshot")
++  public void unchangedDeferred() throws Exception {
++    assertThat(Files.readAllBytes(w.root.resolve("deferred-jobs.json")))
++        .isEqualTo(support().deferredBefore);
++  }
++
++  @When("user 202 sends {string} in a private chat with successful small-source mocks")
++  public void following(String url) {
++    support().growing = false;
++    w.send(url);
++  }
++
++  @Then("the following submission receives a successful summary")
++  public void followingSummary() {
++    success();
++  }
++
++  @Then(
++      "after a deferred retry interval the yt-dlp mock records no further invocation for {string}")
++  public void noRetry(String url) throws Exception {
++    long count =
++        w.commands.stream()
++            .filter(c -> c.getFirst().equals("yt-dlp") && c.getLast().equals(url))
++            .count();
++    w.clock.now = w.clock.instant().plus(Duration.ofHours(2));
++    support().schedule.pass("retryAll", Duration.ofHours(2));
++    assertThat(count).isOne();
++    assertThat(
++            w.commands.stream()
++                .filter(c -> c.getFirst().equals("yt-dlp") && c.getLast().equals(url))
++                .count())
++        .isEqualTo(count);
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/BoundedDownloadSupport.java b/src/it/java/com/video2podcast/functional/BoundedDownloadSupport.java
+new file mode 100644
+index 0000000..5bc7a7a
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/BoundedDownloadSupport.java
+@@ -0,0 +1,171 @@
++package com.video2podcast.functional;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.video2podcast.job.JobFailure;
++import com.video2podcast.media.ProcessResult;
++import java.io.*;
++import java.nio.file.*;
++import java.time.*;
++import java.util.*;
++import java.util.function.Supplier;
++
++/** TD17 fake-process arrangements and isolated filesystem snapshots. */
++final class BoundedDownloadSupport implements AutoCloseable {
++  final PipelineWorld w;
++  long sourceBytes = -1, exactRefusal = -1;
++  String files;
++  boolean growing;
++  ProcessResult lastResult;
++  BoundedMediaServer media;
++  final Map<Path, byte[]> retained = new LinkedHashMap<>();
++  byte[] deferredBefore;
++  Path retainedDir;
++  DeferredSupport.Schedule schedule;
++
++  BoundedDownloadSupport(PipelineWorld w) {
++    this.w = w;
++  }
++
++  ProcessResult acquire(List<String> args, Supplier<JobFailure> watchdog) throws IOException {
++    Path dir = PipelineWorld.output(args).getParent();
++    String metadata =
++        "v2p-meta "
++            + (w.metadata == null
++                ? PipelineWorld.stringify(Map.of("title", w.title, "duration", w.seconds))
++                : w.metadata);
++    String stdout = metadata;
++    long limit = Long.parseLong(args.get(args.indexOf("--max-filesize") + 1));
++    if (exactRefusal >= 0) {
++      stdout +=
++          "\n[download] File is larger than max-filesize ("
++              + exactRefusal
++              + " bytes > "
++              + limit
++              + " bytes). Aborting.";
++    } else if (growing) {
++      // Each file individually fits: only aggregate partial + fragment + bookkeeping size crosses.
++      resize(dir.resolve("source.m4a.part"), 600000);
++      resize(dir.resolve("source.m4a.part-Frag1"), 500000);
++      Files.writeString(dir.resolve("source.m4a.ytdl"), "fragment bookkeeping");
++      JobFailure failure = watchdog.get();
++      assertThat(failure)
++          .as("watchdog must reject aggregate growth during the process")
++          .isNotNull();
++      throw failure;
++    } else if (files != null) {
++      switch (files) {
++        case "no files" -> {}
++        case "only source.m4a.part" -> Files.writeString(dir.resolve("source.m4a.part"), "partial");
++        case "only source.m4a.ytdl" ->
++            Files.writeString(dir.resolve("source.m4a.ytdl"), "bookkeeping");
++        case "an empty source.m4a" -> Files.createFile(dir.resolve("source.m4a"));
++        case "source.m4a and source.webm" -> {
++          Files.writeString(dir.resolve("source.m4a"), "one");
++          Files.writeString(dir.resolve("source.webm"), "two");
++        }
++        default -> throw new AssertionError("Unknown fixture: " + files);
++      }
++    } else {
++      Path source = dir.resolve("source.m4a");
++      Files.copy(MediaFixtures.recording(1, "m4a"), source, StandardCopyOption.REPLACE_EXISTING);
++      if (sourceBytes >= 0) resize(source, sourceBytes);
++    }
++    lastResult = new ProcessResult(0, stdout, "");
++    return lastResult;
++  }
++
++  static void resize(Path path, long length) throws IOException {
++    try (var file = new RandomAccessFile(path.toFile(), "rw")) {
++      file.setLength(length);
++    }
++  }
++
++  void seedRetained() throws IOException {
++    retainedDir =
++        Files.createDirectories(w.root.resolve("work").resolve(UUID.randomUUID().toString()));
++    var j = PipelineWorld.JSON.createObjectNode();
++    j.put("jobId", retainedDir.getFileName().toString())
++        .put("ownerUserId", 101)
++        .put("chatId", 101)
++        .put("summaryMessageId", 701)
++        .put("title", "Retained talk")
++        .put("durationSeconds", 300)
++        .put("createdAt", w.clock.instant().toString());
++    var f = j.putObject("files");
++    for (String kind : List.of("AUDIO", "TRANSCRIPT"))
++      f.putObject(kind)
++          .put("path", kind.equals("AUDIO") ? "source.m4a" : "transcript.txt")
++          .put("state", "AVAILABLE")
++          .put("expiresAt", w.clock.instant().plusSeconds(3600).toString());
++    Files.writeString(retainedDir.resolve("job.json"), j.toString());
++    Files.writeString(retainedDir.resolve("source.m4a"), "retained audio");
++    Files.writeString(retainedDir.resolve("transcript.txt"), "retained transcript");
++    Files.writeString(
++        w.root.resolve("allowed-users.json"),
++        PipelineWorld.stringify(
++            Map.of(
++                "users",
++                List.of(
++                    Map.of("id", 101, "addedAt", w.clock.instant().toString(), "addedBy", 1),
++                    Map.of("id", 202, "addedAt", w.clock.instant().toString(), "addedBy", 1)),
++                "pending",
++                List.of(),
++                "denied",
++                List.of())));
++    // Startup acknowledgements must not rewrite the seeded access file.
++    w.allowed = false;
++    w.user = 202;
++  }
++
++  void snapshot() throws IOException {
++    try (var paths = Files.walk(retainedDir)) {
++      for (Path p : paths.filter(Files::isRegularFile).toList())
++        retained.put(p, Files.readAllBytes(p));
++    }
++    Path access = w.root.resolve("allowed-users.json");
++    retained.put(access, Files.readAllBytes(access));
++  }
++
++  void seedDeferred() throws IOException {
++    Files.writeString(
++        w.root.resolve("deferred-jobs.json"),
++        PipelineWorld.stringify(
++            Map.of(
++                "jobs",
++                List.of(
++                    Map.of(
++                        "id",
++                        UUID.randomUUID().toString(),
++                        "url",
++                        "http://videos.example/unrelated",
++                        "ownerUserId",
++                        303,
++                        "chatId",
++                        303,
++                        "statusMessageId",
++                        909,
++                        "attempts",
++                        0,
++                        "parkedAt",
++                        w.clock.instant().toString())))));
++    deferredBefore = Files.readAllBytes(w.root.resolve("deferred-jobs.json"));
++    schedule = new DeferredSupport.Schedule();
++    // Use real Spring registration, but advance only the retry task explicitly at the final step.
++  }
++
++  void noDeferredForSubmission() {
++    Path path = w.root.resolve("deferred-jobs.json");
++    if (Files.exists(path)) {
++      JsonNode jobs = PipelineWorld.json(PipelineWorld.read(path)).path("jobs");
++      assertThat(jobs.valueStream()).noneMatch(j -> j.path("url").asText().equals(w.lastUrl));
++    }
++  }
++
++  @Override
++  public void close() {
++    if (media != null) media.close();
++    if (schedule != null) schedule.shutdown();
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/BoundedMediaServer.java b/src/it/java/com/video2podcast/functional/BoundedMediaServer.java
+new file mode 100644
+index 0000000..6ae1045
+--- /dev/null
++++ b/src/it/java/com/video2podcast/functional/BoundedMediaServer.java
+@@ -0,0 +1,319 @@
++package com.video2podcast.functional;
++
++import static com.github.tomakehurst.wiremock.client.WireMock.*;
++import static org.assertj.core.api.Assertions.assertThat;
++
++import java.io.*;
++import java.net.*;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.*;
++import java.util.*;
++import java.util.concurrent.*;
++import java.util.concurrent.atomic.*;
++
++/** Local streaming upstream: flushes real media bytes, then holds the HTTP response unfinished. */
++final class BoundedMediaServer implements AutoCloseable {
++  static final String HOST = "http://media.example";
++  static final byte[] MEDIA_ADDRESS = {93, (byte) 184, (byte) 216, 35};
++  final PipelineWorld w;
++  final ServerSocket listener;
++  final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
++  final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
++  final Map<String, Asset> assets = new ConcurrentHashMap<>();
++  final List<String> requests = new CopyOnWriteArrayList<>();
++  final CountDownLatch held = new CountDownLatch(1), release = new CountDownLatch(1);
++  final AtomicLong payloadBytes = new AtomicLong();
++  final AtomicReference<Throwable> failure = new AtomicReference<>();
++  volatile boolean closed, holdPayload, exactLength;
++  String payload = "/source.m4a";
++
++  record Asset(byte[] bytes, String type, boolean media) {}
++
++  BoundedMediaServer(PipelineWorld w) throws IOException {
++    this.w = w;
++    listener = new ServerSocket(0, 20, InetAddress.getLoopbackAddress());
++    w.resolver =
++        host ->
++            host.equals("media.example")
++                ? new InetAddress[] {InetAddress.getByAddress(MEDIA_ADDRESS)}
++                : PipelineWorld.fixtureAddresses(host);
++    w.connector =
++        (address, port, timeout) -> {
++          Socket socket = new Socket();
++          socket.connect(
++              new InetSocketAddress(
++                  "127.0.0.1",
++                  Arrays.equals(address.getAddress(), MEDIA_ADDRESS)
++                      ? listener.getLocalPort()
++                      : w.proxy.port()),
++              (int) timeout.toMillis());
++          return socket;
++        };
++    workers.submit(() -> {
++      while (!closed) {
++        try {
++          Socket socket = listener.accept();
++          sockets.add(socket);
++          workers.submit(() -> serve(socket));
++        } catch (IOException e) {
++          if (!closed) failure.compareAndSet(null, e);
++        }
++      }
++    });
++  }
++
++  void page(String duration, String url) {
++    var data = new LinkedHashMap<String, Object>();
++    data.put("@context", "https://schema.org");
++    data.put("@type", "VideoObject");
++    data.put("name", "Local bounded talk");
++    data.put("contentUrl", HOST + url);
++    data.put("encodingFormat", assets.get(url).type());
++    if (duration != null) data.put("duration", duration);
++    String html =
++        "<html><head><title>Local bounded talk</title><script type=\"application/ld+json\">"
++            + PipelineWorld.stringify(data)
++            + "</script></head><body></body></html>";
++    w.proxy.stubFor(
++        get(urlPathEqualTo("/video"))
++            .willReturn(aResponse().withHeader("Content-Type", "text/html").withBody(html)));
++  }
++
++  void ineligible(String metadata) throws Exception {
++    assets.put(
++        payload,
++        new Asset(Files.readAllBytes(MediaFixtures.recording(1, "m4a")), "audio/mp4", true));
++    switch (metadata) {
++      case "a playlist-only collection" -> {
++        w.proxy.stubFor(
++            get(urlPathEqualTo("/video"))
++                .willReturn(
++                    aResponse()
++                        .withHeader("Content-Type", "application/xspf+xml")
++                        .withBody(
++                            """
++                            <?xml version="1.0" encoding="UTF-8"?>
++                            <playlist version="1" xmlns="http://xspf.org/ns/0/"><trackList>
++                            <track><title>First talk</title><duration>300000</duration>
++                            <location>http://media.example/source.m4a</location></track>
++                            </trackList></playlist>
++                            """)));
++      }
++      case "a live stream" -> {
++        payload = "/live.ts";
++        assets.put(payload, new Asset(new byte[188], "video/mp2t", true));
++        assets.put(
++            "/live.m3u8",
++            new Asset(
++                ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:300\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:300,\n"
++                        + HOST
++                        + payload
++                        + "\n")
++                    .getBytes(StandardCharsets.UTF_8),
++                "application/vnd.apple.mpegurl",
++                false));
++        page("PT300S", "/live.m3u8");
++      }
++      default -> {
++        String duration =
++            metadata.equals("no duration") ? null : "PT" + metadata.split(" ")[1] + "S";
++        page(duration, payload);
++      }
++    }
++  }
++
++  void known(long bytes) throws Exception {
++    exactLength = true;
++    payload = "/source.mp4";
++    byte[] body =
++        Arrays.copyOf(
++            Files.readAllBytes(MediaFixtures.recording(1, "mp4")), Math.toIntExact(bytes));
++    assets.put(payload, new Asset(body, "video/mp4", true));
++    page("PT300S", payload);
++  }
++
++  void unknown(String source, int duration, long bytes) throws Exception {
++    exactLength = false;
++    String ext = source.contains("combined") ? "mp4" : "m4a";
++    byte[] body =
++        Arrays.copyOf(
++            Files.readAllBytes(MediaFixtures.recording(duration, ext)), Math.toIntExact(bytes));
++    if (source.contains("HLS")) {
++      payload = "/segment.ts";
++      Path ts = w.root.resolve("segment.ts");
++      MediaFixtures.run(
++          List.of(
++              "ffmpeg",
++              "-y",
++              "-v",
++              "error",
++              "-i",
++              MediaFixtures.recording(duration, "m4a").toString(),
++              "-c",
++              "copy",
++              "-f",
++              "mpegts",
++              ts.toString()));
++      assets.put(
++          payload,
++          new Asset(
++              Arrays.copyOf(Files.readAllBytes(ts), Math.toIntExact(bytes)), "video/mp2t", true));
++      assets.put(
++          "/finite.m3u8",
++          new Asset(
++              ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:"
++                      + duration
++                      + "\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:"
++                      + duration
++                      + ",\n"
++                      + HOST
++                      + payload
++                      + "\n#EXT-X-ENDLIST\n")
++                  .getBytes(StandardCharsets.UTF_8),
++              "application/vnd.apple.mpegurl",
++              false));
++      page("PT" + duration + "S", "/finite.m3u8");
++    } else if (source.contains("DASH")) {
++      Path dash = Files.createDirectories(w.root.resolve("dash"));
++      MediaFixtures.run(
++          List.of(
++              "ffmpeg",
++              "-y",
++              "-v",
++              "error",
++              "-i",
++              MediaFixtures.recording(duration, "m4a").toString(),
++              "-c",
++              "copy",
++              "-seg_duration",
++              "300",
++              "-f",
++              "dash",
++              dash.resolve("finite.mpd").toString()));
++      try (var paths = Files.list(dash)) {
++        for (Path file : paths.toList()) {
++          String name = file.getFileName().toString();
++          byte[] data = Files.readAllBytes(file);
++          boolean segment = name.endsWith(".m4s") && !name.startsWith("init");
++          if (segment) data = Arrays.copyOf(data, Math.toIntExact(bytes));
++          assets.put(
++              "/" + name,
++              new Asset(
++                  data, name.endsWith(".mpd") ? "application/dash+xml" : "audio/mp4", segment));
++        }
++      }
++      payload = "/chunk-stream0-00001.m4s";
++      page("PT" + duration + "S", "/finite.mpd");
++    } else {
++      payload = "/source." + ext;
++      assets.put(payload, new Asset(body, ext.equals("mp4") ? "video/mp4" : "audio/mp4", true));
++      page("PT" + duration + "S", payload);
++    }
++  }
++
++  void serve(Socket socket) {
++    try (socket) {
++      socket.setSoTimeout(3000);
++      String head = EgressHttp.readHead(socket.getInputStream());
++      if (head.isEmpty()) return;
++      String[] first = head.split("\r\n")[0].split(" ");
++      String path = first[1].startsWith("http") ? URI.create(first[1]).getPath() : first[1];
++      requests.add(first[0] + " " + path);
++      Asset asset = assets.get(path);
++      OutputStream out = socket.getOutputStream();
++      if (asset == null) {
++        out.write(
++            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
++                .getBytes(StandardCharsets.US_ASCII));
++        return;
++      }
++      boolean chunked = asset.media && !exactLength;
++      String headers =
++          "HTTP/1.1 200 OK\r\nContent-Type: "
++              + asset.type
++              + "\r\nConnection: close\r\n"
++              + (chunked ? "Transfer-Encoding: chunked" : "Content-Length: " + asset.bytes.length)
++              + "\r\n\r\n";
++      out.write(headers.getBytes(StandardCharsets.US_ASCII));
++      out.flush();
++      if (first[0].equals("HEAD")) return;
++      if (asset.media && exactLength) {
++        // Give a header-only refusal time to close its connection. A downloader that continues
++        // reading receives actual bytes; the assertion never relies on an always-empty fixture.
++        socket.setSoTimeout(750);
++        try {
++          if (socket.getInputStream().read() == -1) return;
++        } catch (SocketTimeoutException expected) {
++        }
++      }
++      if (chunked) {
++        for (int at = 0; at < asset.bytes.length; at += 32768) {
++          int n = Math.min(32768, asset.bytes.length - at);
++          out.write((Integer.toHexString(n) + "\r\n").getBytes(StandardCharsets.US_ASCII));
++          out.write(asset.bytes, at, n);
++          out.write("\r\n".getBytes(StandardCharsets.US_ASCII));
++          out.flush();
++          payloadBytes.addAndGet(n);
++        }
++        if (holdPayload) {
++          held.countDown();
++          if (!release.await(45, TimeUnit.SECONDS))
++            throw new AssertionError("Held media response not released");
++        }
++        out.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
++      } else {
++        out.write(asset.bytes);
++        out.flush();
++        if (asset.media) payloadBytes.addAndGet(asset.bytes.length);
++      }
++    } catch (IOException expectedDisconnect) {
++      // Cancellation closes the connection while the response remains deliberately unfinished.
++    } catch (Throwable error) {
++      failure.compareAndSet(null, error);
++    } finally {
++      sockets.remove(socket);
++    }
++  }
++
++  void assertHeld() {
++    assertThat(held.getCount()).as("upstream sent the oversized prefix").isZero();
++    assertThat(release.getCount()).as("remaining response has not been released").isOne();
++    assertThat(payloadBytes.get()).isGreaterThan(1048576);
++    assertThat(failure.get()).isNull();
++  }
++
++  @Override
++  public void close() {
++    if (closed) return;
++    try {
++      Files.writeString(
++          w.root.resolve("bounded-upstream.log"),
++          PipelineWorld.stringify(
++              Map.of(
++                  "requests",
++                  requests,
++                  "payloadBytes",
++                  payloadBytes.get(),
++                  "held",
++                  held.getCount() == 0,
++                  "released",
++                  release.getCount() == 0,
++                  "failure",
++                  String.valueOf(failure.get()))));
++    } catch (IOException e) {
++      throw new UncheckedIOException(e);
++    }
++    closed = true;
++    release.countDown();
++    try {
++      listener.close();
++    } catch (IOException ignored) {
++    }
++    for (Socket socket : sockets)
++      try {
++        socket.close();
++      } catch (IOException ignored) {
++      }
++    workers.shutdownNow();
++  }
++}
+diff --git a/src/it/java/com/video2podcast/functional/DeliveryConcurrencySupport.java b/src/it/java/com/video2podcast/functional/DeliveryConcurrencySupport.java
+index 9e4d562..3fff772 100644
+--- a/src/it/java/com/video2podcast/functional/DeliveryConcurrencySupport.java
++++ b/src/it/java/com/video2podcast/functional/DeliveryConcurrencySupport.java
+@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.JsonNode;
+ import com.fasterxml.jackson.databind.node.ObjectNode;
+ import com.github.tomakehurst.wiremock.http.Request;
+ import com.github.tomakehurst.wiremock.http.ResponseDefinition;
++import com.video2podcast.job.JobFailure;
+ import com.video2podcast.media.ProcessResult;
+ import java.nio.file.*;
+ import java.time.Duration;
+@@ -44,13 +45,14 @@ final class DeliveryConcurrencySupport implements AutoCloseable {
+     this.w = w;
+   }
+ 
+-  ProcessResult run(List<String> args, Duration timeout) {
++  ProcessResult run(
++      List<String> args, Duration timeout, java.util.function.Supplier<JobFailure> watchdog) {
+     if (args.getFirst().equals("ffprobe")
+         || (args.getFirst().equals("ffmpeg") && args.getLast().endsWith("out.m4a"))) {
+       w.retention.commands.add(List.copyOf(args));
+-      return w.audio.run(args, timeout);
++      return w.audio.run(args, timeout, watchdog);
+     }
+-    return w.retention.run(args, timeout);
++    return w.retention.run(args, timeout, watchdog);
+   }
+ 
+   void seedAccess() {
+diff --git a/src/it/java/com/video2podcast/functional/EgressGuardIT.java b/src/it/java/com/video2podcast/functional/EgressGuardIT.java
+index 4a1a877..bcf9b63 100644
+--- a/src/it/java/com/video2podcast/functional/EgressGuardIT.java
++++ b/src/it/java/com/video2podcast/functional/EgressGuardIT.java
+@@ -98,14 +98,14 @@ class EgressGuardIT {
+       InetAddress[] publicAnswer = {EgressWorld.PUBLIC};
+       InetAddress[] internalAnswer = {EgressWorld.INTERNAL};
+       if (stage.equals("metadata")) world.answer("rebind.test", publicAnswer, internalAnswer);
+-      else world.answer("rebind.test", publicAnswer, publicAnswer, internalAnswer);
++      else world.answer("rebind.test", publicAnswer, internalAnswer);
+ 
+       world.pipeline.send("http://rebind.test/video");
+ 
+       world.unsupported();
+       assertThat(world.responses).extracting(EgressHttp.Response::status).containsExactly(403);
+       assertThat(world.connections).isEmpty();
+-      assertThat(world.lookups("rebind.test")).isEqualTo(stage.equals("metadata") ? 2 : 3);
++      assertThat(world.lookups("rebind.test")).isEqualTo(2);
+     }
+   }
+ 
+@@ -176,7 +176,7 @@ class EgressGuardIT {
+                   .pipeline
+                   .context
+                   .getBean(YtDlpClient.class)
+-                  .downloadAudio("http://public.test/video", directory))
++                  .download("http://public.test/video", directory))
+           .isInstanceOfSatisfying(
+               JobFailure.class,
+               failure -> assertThat(failure.kind()).isEqualTo(JobFailure.Kind.UNSUPPORTED));
+@@ -208,7 +208,10 @@ class EgressGuardIT {
+               .pipeline
+               .context
+               .getBean(YtDlpClient.class)
+-              .fetchMetadata("http://public.test/video");
++              .download(
++                  "http://public.test/video",
++                  Files.createDirectory(world.pipeline.root.resolve("direct-media")))
++              .metadata();
+ 
+       assertThat(metadata.title()).isEqualTo("Example talk");
+       assertThat(world.lookups("public.test")).isEqualTo(2);
+@@ -258,7 +261,7 @@ class EgressGuardIT {
+   }
+ 
+   @Test
+-  void publicLinkStillProducesSummaryWithBothGuardedCommands() throws Exception {
++  void publicLinkStillProducesSummaryWithOneGuardedAcquisition() throws Exception {
+     try (var world = new EgressWorld()) {
+       world.pipeline.begin();
+       world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
+@@ -272,13 +275,15 @@ class EgressGuardIT {
+       var commands =
+           world.pipeline.commands.stream().filter(c -> c.getFirst().equals("yt-dlp")).toList();
+       assertThat(commands)
+-          .hasSize(2)
++          .hasSize(1)
+           .allSatisfy(args -> {
+             assertThat(args).containsSubsequence("--downloader", "native", "--hls-prefer-native");
+             assertThat(args.get(args.indexOf("--proxy") + 1)).startsWith("http://egress:");
+           });
+       var download = commands.getLast();
+-      assertThat(download).containsSubsequence("--match-filter", "!is_live");
++      assertThat(download)
++          .containsSubsequence(
++              "--match-filters", "!is_live & duration>0 & duration<=10800 & !playlist_index");
+       String filter = "[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']";
+       assertThat(download.get(download.indexOf("-f") + 1))
+           .isEqualTo("bestaudio[ext=m4a]" + filter + "/bestaudio" + filter + "/best" + filter);
+diff --git a/src/it/java/com/video2podcast/functional/EgressWorld.java b/src/it/java/com/video2podcast/functional/EgressWorld.java
+index 3bdbdec..436442a 100644
+--- a/src/it/java/com/video2podcast/functional/EgressWorld.java
++++ b/src/it/java/com/video2podcast/functional/EgressWorld.java
+@@ -67,9 +67,10 @@ final class EgressWorld implements AutoCloseable {
+     return lookups.getOrDefault(host, new AtomicInteger()).get();
+   }
+ 
+-  ProcessResult run(List<String> args, Duration timeout) {
+-    if (!args.getFirst().equals("yt-dlp") || !PipelineWorld.stage(args).equals(networkStage)) {
+-      return pipeline.run(args, timeout);
++  ProcessResult run(
++      List<String> args, Duration timeout, java.util.function.Supplier<JobFailure> watchdog) {
++    if (!args.getFirst().equals("yt-dlp")) {
++      return pipeline.run(args, timeout, watchdog);
+     }
+     pipeline.commands.add(List.copyOf(args));
+     try {
+@@ -93,7 +94,11 @@ final class EgressWorld implements AutoCloseable {
+         if (networkStage.equals("download")) {
+           Files.copy(MediaFixtures.recording(1, "m4a"), partial.resolveSibling("source.m4a"));
+         }
+-        return new ProcessResult(0, "{\"title\":\"Example talk\",\"duration\":300}", "");
++        if (networkStage.equals("metadata")) {
++          Path source = PipelineWorld.output(args).getParent().resolve("source.m4a");
++          Files.copy(MediaFixtures.recording(1, "m4a"), source);
++        }
++        return new ProcessResult(0, "v2p-meta {\"title\":\"Example talk\",\"duration\":300}", "");
+       }
+       return new ProcessResult(1, "", "download failed");
+     } catch (IOException e) {
+diff --git a/src/it/java/com/video2podcast/functional/FailureModeSteps.java b/src/it/java/com/video2podcast/functional/FailureModeSteps.java
+index 0277159..dc7b5a6 100644
+--- a/src/it/java/com/video2podcast/functional/FailureModeSteps.java
++++ b/src/it/java/com/video2podcast/functional/FailureModeSteps.java
+@@ -227,6 +227,10 @@ public class FailureModeSteps {
+   @When(
+       "^user (\\d+) sends \"([^\"]*)\" in a private chat(?: after startup| before the held responses are released| before the PT24H cooldown ends)?$")
+   public void send(long user, String text) {
++    if (w.health == null) {
++      w.send(text, "private", user);
++      return;
++    }
+     if (!text.startsWith("/")) w.user = user;
+     h.send(user, text);
+   }
+@@ -307,6 +311,10 @@ public class FailureModeSteps {
+   @Then(
+       "this submission produces a queued acknowledgement and a summary with both download buttons")
+   public void summary() {
++    if (w.health == null) {
++      new BoundedDownloadSteps(w).success();
++      return;
++    }
+     h.summary(w.user);
+     new PipelineAssertionSteps(w).buttons("Download audio", "Download transcript");
+     assertThat(h.messages(w.user)).anyMatch(e -> e.text().startsWith("Queued:"));
+@@ -508,16 +516,28 @@ public class FailureModeSteps {
+ 
+   @Given("user 101 has a retained unexpired published job with audio and transcript files")
+   public void retained() throws Exception {
++    if (w.health == null) {
++      new BoundedDownloadSteps(w).retained();
++      return;
++    }
+     h.retained();
+   }
+ 
+   @Given("user 202 is allowed and has a distinct private chat")
+   public void allow202() {
++    if (w.health == null) {
++      new BoundedDownloadSteps(w).secondUser();
++      return;
++    }
+     h.start();
+   }
+ 
+   @Given("snapshots of user 101's job files and the access file have been recorded")
+   public void snapshot() throws Exception {
++    if (w.health == null) {
++      new BoundedDownloadSteps(w).snapshots();
++      return;
++    }
+     try (var paths = Files.walk(h.retained)) {
+       for (Path p : paths.filter(Files::isRegularFile).toList())
+         h.snapshots.put(p, Files.readAllBytes(p));
+@@ -527,6 +547,10 @@ public class FailureModeSteps {
+ 
+   @Then("user 101's retained files and the access file match their snapshots")
+   public void unchanged() throws Exception {
++    if (w.health == null) {
++      new BoundedDownloadSteps(w).unchanged();
++      return;
++    }
+     for (var e : h.snapshots.entrySet())
+       assertThat(Files.readAllBytes(e.getKey())).containsExactly(e.getValue());
+     accessUnchanged();
+diff --git a/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java b/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java
+index bc4e41c..951b4c6 100644
+--- a/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java
++++ b/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java
+@@ -29,10 +29,10 @@ public class MediaAssertionSteps {
+   }
+ 
+   @Then(
+-      "the yt-dlp mock records the complete URL as one final argument immediately after {string} for metadata and download")
++      "the yt-dlp mock records the complete URL as one final argument immediately after {string} in the single acquisition invocation")
+   public void bothUrl(String marker) {
+     w.done();
+-    assertThat(w.commands.stream().filter(c -> c.getFirst().equals("yt-dlp"))).hasSize(2);
++    assertThat(w.commands.stream().filter(c -> c.getFirst().equals("yt-dlp"))).hasSize(1);
+     urlArgument(w.lastUrl, marker);
+   }
+ 
+@@ -72,11 +72,11 @@ public class MediaAssertionSteps {
+         .noneMatch(c -> c.contains("aac") || c.stream().anyMatch(a -> a.endsWith("out.m4a")));
+   }
+ 
+-  @Then("the yt-dlp mock records {string} for metadata and download")
++  @Then("the yt-dlp mock records {string} in the single acquisition invocation")
+   public void playlistOptions(String s) {
+     w.done();
+     assertThat(w.commands.stream().filter(c -> c.getFirst().equals("yt-dlp")).toList())
+-        .hasSize(2)
++        .hasSize(1)
+         .allSatisfy(c -> assertThat(c).contains(s));
+   }
+ 
+diff --git a/src/it/java/com/video2podcast/functional/MetadataProjectionIT.java b/src/it/java/com/video2podcast/functional/MetadataProjectionIT.java
+index d99a9a4..0bd0ddb 100644
+--- a/src/it/java/com/video2podcast/functional/MetadataProjectionIT.java
++++ b/src/it/java/com/video2podcast/functional/MetadataProjectionIT.java
+@@ -42,9 +42,8 @@ class MetadataProjectionIT {
+       assertThat(world.summaries()).isEmpty();
+       assertThat(world.service("whisper")).isEmpty();
+       assertThat(world.service("ollama")).isEmpty();
+-      assertThat(world.commands.stream().filter(c -> PipelineWorld.stage(c).equals("download")))
+-          .as("collection must not start an audio download")
+-          .isEmpty();
++      assertThat(world.commands.stream().filter(c -> c.getFirst().equals("yt-dlp"))).hasSize(1);
++      world.proxy.verify(0, getRequestedFor(urlPathMatching("/(first|second)\\.m4a")));
+       world.noUploads();
+     }
+   }
+diff --git a/src/it/java/com/video2podcast/functional/PipelineAssertionSteps.java b/src/it/java/com/video2podcast/functional/PipelineAssertionSteps.java
+index 5a92d01..68cab17 100644
+--- a/src/it/java/com/video2podcast/functional/PipelineAssertionSteps.java
++++ b/src/it/java/com/video2podcast/functional/PipelineAssertionSteps.java
+@@ -416,6 +416,10 @@ public class PipelineAssertionSteps {
+ 
+   @Then("no working directory for this submission remains")
+   public void noWork() {
++    if (w.bounded != null) {
++      new BoundedDownloadSteps(w).cleanup();
++      return;
++    }
+     if (!w.calls("editMessageText").isEmpty()) w.finishOne();
+     assertThat(w.dirs()).isEmpty();
+   }
+diff --git a/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java b/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java
+index 4a8dd98..ab29038 100644
+--- a/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java
++++ b/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java
+@@ -320,6 +320,7 @@ public class PipelineSetupSteps {
+   public void metadataJson(String s) {
+     w.fake = true;
+     w.metadata = s;
++    w.missing = "no files";
+   }
+ 
+   @Given("the yt-dlp mock returns metadata for a playlist rather than one video")
+diff --git a/src/it/java/com/video2podcast/functional/PipelineWorld.java b/src/it/java/com/video2podcast/functional/PipelineWorld.java
+index 142bb9c..e02d537 100644
+--- a/src/it/java/com/video2podcast/functional/PipelineWorld.java
++++ b/src/it/java/com/video2podcast/functional/PipelineWorld.java
+@@ -41,11 +41,14 @@ import org.springframework.context.annotation.Primary;
+ /** Scenario-owned application and external fixtures. No processing service is invoked by steps. */
+ public class PipelineWorld implements AutoCloseable {
+   static final ObjectMapper JSON = new ObjectMapper();
+-  static final String TAGS = "@T8 or @T9 or @T10 or @T11 or @TD2 or @T18 or @T19";
++  static final String TAGS = "@T8 or @T9 or @T10 or @T11 or @TD2 or @T18 or @T19 or @TD17";
+   static final Duration WAIT = Duration.ofSeconds(30);
+   final List<Event> events = new CopyOnWriteArrayList<>();
+   final List<List<String>> commands = new CopyOnWriteArrayList<>();
+   ProcessRunner processOverride;
++  BoundedDownloadSupport bounded;
++  final List<Duration> processTimeouts = new CopyOnWriteArrayList<>();
++  final Set<ProcessHandle> toolProcesses = ConcurrentHashMap.newKeySet();
+   // Resolve fixture names without public DNS. The connector maps checked public addresses to the
+   // local media server; the production egress proxy still performs its real policy checks.
+   HostResolver resolver = PipelineWorld::fixtureAddresses;
+@@ -59,6 +62,7 @@ public class PipelineWorld implements AutoCloseable {
+   final List<ProcessWindow> processWindows = new CopyOnWriteArrayList<>();
+   String privateMetadataUrl;
+   final Map<String, String> properties = new LinkedHashMap<>();
++  final Map<String, Object> environment = new LinkedHashMap<>();
+   final Map<Event, byte[]> expectedWavs = new ConcurrentHashMap<>();
+   final Map<Path, byte[]> audioSnapshot = new ConcurrentHashMap<>();
+   final Map<Event, Long> responseReady = new ConcurrentHashMap<>();
+@@ -146,6 +150,12 @@ public class PipelineWorld implements AutoCloseable {
+     context =
+         new SpringApplicationBuilder(Video2PodcastApplication.class, Fixtures.class)
+             .initializers(c -> {
++              if (!environment.isEmpty())
++                c.getEnvironment()
++                    .getPropertySources()
++                    .addFirst(
++                        new org.springframework.core.env.SystemEnvironmentPropertySource(
++                            "scenarioEnvironment", environment));
+               if (health != null) health.attachLogs();
+               c.getBeanFactory().registerSingleton("pipelineFixtureClock", clock);
+               c.getBeanFactory()
+@@ -154,6 +164,10 @@ public class PipelineWorld implements AutoCloseable {
+                       processOverride == null ? (ProcessRunner) this::run : processOverride);
+               c.getBeanFactory().registerSingleton("pipelineFixtureResolver", resolver);
+               c.getBeanFactory().registerSingleton("pipelineFixtureConnector", connector);
++              if (bounded != null && bounded.schedule != null) {
++                bounded.schedule.initialize();
++                c.getBeanFactory().registerSingleton("taskScheduler", bounded.schedule);
++              }
+               if (deferred != null) {
+                 deferred.schedule.initialize();
+                 c.getBeanFactory().registerSingleton("taskScheduler", deferred.schedule);
+@@ -264,10 +278,10 @@ public class PipelineWorld implements AutoCloseable {
+       fixture(e.getValue().seconds, e.getValue().ext, e.getKey());
+   }
+ 
+-  ProcessResult run(List<String> original, Duration limit) {
++  ProcessResult run(List<String> original, Duration limit, Supplier<JobFailure> watchdog) {
+     long began = System.nanoTime();
+     try {
+-      return runCommand(original, limit);
++      return runCommand(original, limit, watchdog);
+     } finally {
+       processWindows.add(new ProcessWindow(began, System.nanoTime()));
+     }
+@@ -284,7 +298,8 @@ public class PipelineWorld implements AutoCloseable {
+ 
+   record ProcessWindow(long start, long end) {}
+ 
+-  private ProcessResult runCommand(List<String> original, Duration limit) {
++  private ProcessResult runCommand(
++      List<String> original, Duration limit, Supplier<JobFailure> watchdog) {
+     if (refuseWhisperDuringWork) {
+       refuseWhisperDuringWork = false;
+       whisper.stop();
+@@ -295,13 +310,16 @@ public class PipelineWorld implements AutoCloseable {
+     }
+     if (health != null) health.process(original);
+     commands.add(List.copyOf(original));
++    processTimeouts.add(limit);
+     String stage = stage(original);
+     try {
+-      if (stage.equals("metadata")
++      if (stage.equals("download")
+           && privateMetadataUrl != null
+           && original.contains(privateMetadataUrl))
+         return new ProcessResult(1, "", "This video is private");
+-      if (stage.equals(failStage)) {
++      if (stage.equals(failStage)
++          || (stage.equals("download")
++              && Set.of("metadata", "acquisition").contains(failStage == null ? "" : failStage))) {
+         if (stage.equals("download")) {
+           Path dir = output(original).getParent();
+           Files.createDirectories(dir);
+@@ -313,7 +331,21 @@ public class PipelineWorld implements AutoCloseable {
+       if (!fake) {
+         var args = new ArrayList<>(original);
+         if (args.getFirst().equals("yt-dlp")) args.add(1, "--ignore-config");
+-        ProcessResult result = new DefaultProcessRunner().run(args, limit);
++        ProcessResult result =
++            new DefaultProcessRunner()
++                .run(
++                    args,
++                    limit,
++                    () -> {
++                      if (bounded != null && original.getFirst().equals("yt-dlp"))
++                        ProcessHandle.current()
++                            .descendants()
++                            .forEach(h -> {
++                              toolProcesses.add(h);
++                              h.descendants().forEach(toolProcesses::add);
++                            });
++                      return watchdog.get();
++                    });
+         Files.writeString(
+             root.resolve("process.log"),
+             stage + "\n" + result.stdout() + "\n" + result.stderr() + "\n",
+@@ -321,14 +353,11 @@ public class PipelineWorld implements AutoCloseable {
+             StandardOpenOption.APPEND);
+         return result;
+       }
+-      if (stage.equals("metadata"))
+-        return new ProcessResult(
+-            0,
+-            metadata != null ? metadata : stringify(Map.of("title", title, "duration", seconds)),
+-            "");
+       Path out = output(original);
+       Files.createDirectories(out.getParent());
+       if (stage.equals("download")) {
++        if (bounded != null) return bounded.acquire(original, watchdog);
++        if (metadata != null && missing != null) return new ProcessResult(0, fakeMetadata(), "");
+         if (missing != null) {
+           if (!missing.equals("no files"))
+             Files.writeString(
+@@ -349,12 +378,26 @@ public class PipelineWorld implements AutoCloseable {
+               MediaFixtures.wav(),
+               out.getParent().resolve("chunk-%03d.wav".formatted(i)),
+               StandardCopyOption.REPLACE_EXISTING);
+-      return new ProcessResult(0, "", "");
++      return new ProcessResult(0, stage.equals("download") ? fakeMetadata() : "", "");
+     } catch (IOException e) {
+       throw new UncheckedIOException(e);
+     }
+   }
+ 
++  private String fakeMetadata() {
++    if (metadata != null) {
++      try {
++        var node = JSON.readTree(metadata);
++        if (node != null && Set.of("playlist", "multi_video").contains(node.path("_type").asText()))
++          return "v2p-playlist {\"_type\":\"playlist\"}";
++      } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
++        // Malformed tool text is deliberately passed through for the application's parser.
++      }
++    }
++    return "v2p-meta "
++        + (metadata != null ? metadata : stringify(Map.of("title", title, "duration", seconds)));
++  }
++
+   static String stage(List<String> args) {
+     return args.getFirst().equals("yt-dlp")
+         ? (args.contains("--skip-download") ? "metadata" : "download")
+@@ -664,6 +707,7 @@ public class PipelineWorld implements AutoCloseable {
+   @Override
+   public void close() {
+     active = false;
++    if (bounded != null) bounded.close();
+     holds.forEach(h -> h.release.countDown());
+     if (context != null) {
+       try {
+diff --git a/src/it/java/com/video2podcast/functional/RetentionSupport.java b/src/it/java/com/video2podcast/functional/RetentionSupport.java
+index aaa1407..caa2fd1 100644
+--- a/src/it/java/com/video2podcast/functional/RetentionSupport.java
++++ b/src/it/java/com/video2podcast/functional/RetentionSupport.java
+@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
+ 
+ import com.fasterxml.jackson.databind.JsonNode;
+ import com.fasterxml.jackson.databind.node.ObjectNode;
++import com.video2podcast.job.JobFailure;
+ import com.video2podcast.media.DefaultProcessRunner;
+ import com.video2podcast.media.ProcessResult;
+ import java.nio.file.*;
+@@ -71,14 +72,11 @@ final class RetentionSupport {
+     w.before.putAll(restartBefore);
+   }
+ 
+-  ProcessResult run(List<String> args, Duration timeout) {
++  ProcessResult run(
++      List<String> args, Duration timeout, java.util.function.Supplier<JobFailure> watchdog) {
+     commands.add(List.copyOf(args));
+     try {
+       if (args.getFirst().equals("yt-dlp")) {
+-        if (PipelineWorld.stage(args).equals("metadata"))
+-          // --print omits absent fields: a single video has no playlist_index or collection _type.
+-          return new ProcessResult(
+-              0, "{\"title\":\"Earlier video\",\"duration\":60,\"is_live\":false}", "");
+         Path source = Path.of(args.get(args.indexOf("-o") + 1).replace("%(ext)s", "m4a"));
+         liveDir = source.getParent();
+         if (holdDownload) {
+@@ -88,8 +86,10 @@ final class RetentionSupport {
+         }
+         if (failDownload) return new ProcessResult(1, "", "download fixture failed");
+         Files.copy(w.audio.source, source, StandardCopyOption.REPLACE_EXISTING);
++        return new ProcessResult(
++            0, "v2p-meta {\"title\":\"Earlier video\",\"duration\":60,\"is_live\":false}", "");
+       } else if (args.getFirst().equals("ffprobe")) {
+-        return new DefaultProcessRunner().run(args, timeout);
++        return new DefaultProcessRunner().run(args, timeout, watchdog);
+       } else if (args.getFirst().equals("ffmpeg")) {
+         String output = args.getLast();
+         Path target = Path.of(output.replace("%03d", "000"));
+diff --git a/src/it/java/com/video2podcast/functional/ScenarioFixtureIT.java b/src/it/java/com/video2podcast/functional/ScenarioFixtureIT.java
+index fb6e5da..1941a08 100644
+--- a/src/it/java/com/video2podcast/functional/ScenarioFixtureIT.java
++++ b/src/it/java/com/video2podcast/functional/ScenarioFixtureIT.java
+@@ -136,7 +136,7 @@ class ScenarioFixtureIT {
+       assertThat(entries.get(0).path("url").asText())
+           .isEqualTo("http://videos.example/t11-refusal");
+       assertThat(w.commands.stream().map(PipelineWorld::stage).toList())
+-          .containsExactly("metadata", "download", "WAV", "split");
++          .containsExactly("download", "WAV", "split");
+       assertThat(w.calls("editMessageText")).anyMatch(e -> e.text().equals("Transcribing 1/1…"));
+       assertThat(w.service("ollama")).isEmpty();
+       assertThat(w.dirs()).isEmpty();
+diff --git a/src/it/java/com/video2podcast/functional/TranscriptWorld.java b/src/it/java/com/video2podcast/functional/TranscriptWorld.java
+index 136129f..1812639 100644
+--- a/src/it/java/com/video2podcast/functional/TranscriptWorld.java
++++ b/src/it/java/com/video2podcast/functional/TranscriptWorld.java
+@@ -163,7 +163,7 @@ public class TranscriptWorld implements AutoCloseable {
+                       : retention != null
+                           ? retention::run
+                           : audio == null
+-                              ? (command, timeout) -> {
++                              ? (command, timeout, watchdog) -> {
+                                 throw new AssertionError(
+                                     "Transcript tap invoked a media process: " + command);
+                               }
+diff --git a/src/it/resources/media/tone-1.mp4 b/src/it/resources/media/tone-1.mp4
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c739cf47a98bd3ec0ddc0130dd1962d6d9bb919
+GIT binary patch
+literal 3692
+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
+G;(q~Pbq%rr
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/it/resources/media/tone-30.m4a b/src/it/resources/media/tone-30.m4a
+new file mode 100644
+index 0000000000000000000000000000000000000000..880cb153b4a1ef5c55746950fc27eccb19db30e8
+GIT binary patch
+literal 43411
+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
+F-vLiW&fWk3
+
+literal 0
+HcmV?d00001
+

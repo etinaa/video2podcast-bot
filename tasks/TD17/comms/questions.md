@@ -101,3 +101,6 @@ Accepted analyst/developer scope clarification after reading the pinned substrin
 
 ## Tester re-review · Q-tester-5 scenario correction
 Re-read the corrected failure-message outline: connection reset /tmp/secret retains the generic expected message and every example now explicitly checks that no Telegram message contains the raw stderr. The existing shared privacy step supports this assertion. This removes an unintended classifier-change requirement while preserving TD17 scope and raw-output safety. Design approved after this scenario revision.
+
+## Step 3 fixture delivery decision · orchestrator → tester
+The orchestrator directed keeping src/it/resources/media/tone-1.mp4 and tone-30.m4a and including them in the test commit, matching the other checked-in tone fixtures and the media README. Tester acknowledged; both files remain in place. No .gitignore change. This supersedes the tester's initial cache-ignore recommendation.
