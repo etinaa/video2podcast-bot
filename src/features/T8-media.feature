@@ -3,6 +3,7 @@ Feature: Prepare audio after a video link message
   Drive the bot through Telegram; observe HTTP requests, tool arguments and files.
   Success paths use real yt-dlp and ffmpeg with WireMock fixtures and no external DNS.
   Process mocks are limited to failures and argument checks; manual audio checks stay manual.
+  One acquisition invocation may reject metadata without fetching any media payload.
 
   Background:
     Given an allowed Telegram user
@@ -63,7 +64,7 @@ Feature: Prepare audio after a video link message
   Scenario: Pass URL punctuation literally to yt-dlp
     Given process mocks are enabled for tool argument checks
     When the user sends "http://videos.example/video?q=a;b&value=$(id)" in a private chat
-    Then the yt-dlp mock records the complete URL as one final argument immediately after "--" for metadata and download
+    Then the yt-dlp mock records the complete URL as one final argument immediately after "--" in the single acquisition invocation
 
   @R4
   Scenario Outline: Report media stage timeouts in chat
@@ -72,24 +73,27 @@ Feature: Prepare audio after a video link message
     Then the bot replies with "Processing took too long and was stopped."
 
     Examples:
-      | stage    |
-      | metadata |
-      | download |
-      | WAV      |
-      | split    |
+      | stage       |
+      | acquisition |
+      | WAV         |
+      | split       |
 
   @R5
   Scenario Outline: Enforce the duration limit before downloading
-    Given MAX_VIDEO_DURATION is "<limit>"
-    And the yt-dlp mock returns title "Example talk" and duration <seconds> seconds
+    Given process mocks are enabled for tool argument checks
+    And MAX_VIDEO_DURATION is "<limit>"
+    And the single yt-dlp mock prints metadata with title "Example talk" and duration <seconds> seconds and skips media with exit code 0
     When the user sends "http://videos.example/video" in a private chat
-    Then the yt-dlp mock records <downloads> audio download invocations
+    Then the yt-dlp mock records exactly one invocation for this submission
+    And that invocation contains a pre-download duration guard for "<limit>"
+    And the bot replies with "<message>"
+    And this submission produces no ffmpeg, Whisper inference or Ollama chat request
 
     Examples:
-      | limit | seconds | downloads |
-      | PT3H  | 10800.1 | 0         |
-      | PT3H  | 10801   | 0         |
-      | PT2H  | 7201    | 0         |
+      | limit | seconds | message                          |
+      | PT3H  | 10800.1 | The video is longer than 3 hours. |
+      | PT3H  | 10801   | The video is longer than 3 hours. |
+      | PT2H  | 7201    | The video is longer than 2 hours. |
 
   @R5
   Scenario Outline: Accept recordings exactly at the duration limit
@@ -113,11 +117,14 @@ Feature: Prepare audio after a video link message
     Then the bot replies with "The video is longer than 2 hours."
 
   @R5
-  Scenario Outline: Reject live or unusable metadata in chat
-    Given the yt-dlp mock exits with code 0 and metadata <metadata>
+  Scenario Outline: Reject live or unusable duration metadata in chat
+    Given process mocks are enabled for tool argument checks
+    And the single yt-dlp mock exits with code 0 and metadata <metadata> without a completed source
     When the user sends "http://videos.example/video" in a private chat
     Then the bot replies with "<message>"
-    And the yt-dlp mock records no audio download invocation
+    And the yt-dlp mock records exactly one invocation for this submission
+    And that invocation contains pre-download guards for live streams, positive available duration and playlist entries
+    And this submission produces no ffmpeg, Whisper inference or Ollama chat request
 
     Examples:
       | metadata                                       | message                                               |
@@ -127,10 +134,23 @@ Feature: Prepare audio after a video link message
       | {"title":"Talk","duration":"unknown"}          | This link is not a supported video.                   |
       | {"title":"Talk","duration":0}                  | This link is not a supported video.                   |
       | {"title":"Talk","duration":-1}                 | This link is not a supported video.                   |
-      | not-json                                       | Could not process this video. Please try again later. |
-      | []                                             | Could not process this video. Please try again later. |
-      | {"duration":300}                               | Could not process this video. Please try again later. |
-      | {"title":" ","duration":300}                   | Could not process this video. Please try again later. |
+
+  @R5 @R10
+  Scenario Outline: Report malformed or title-invalid acquisition metadata
+    Given process mocks are enabled for tool argument checks
+    And the single yt-dlp mock exits with code 0 and metadata <metadata> without a completed source
+    When the user sends "http://videos.example/video" in a private chat
+    Then the bot replies with "Could not process this video. Please try again later."
+    And the yt-dlp mock records exactly one invocation for this submission
+    And this submission produces no ffmpeg, Whisper inference or Ollama chat request
+    And no successful Telegram summary or download keyboard is sent for it
+
+    Examples:
+      | metadata                     |
+      | not-json                     |
+      | []                           |
+      | {"duration":300}             |
+      | {"title":" ","duration":300} |
 
   @R6 @R7 @R8
   Scenario: Download a separate m4a audio track and prepare WAV chunks
@@ -166,15 +186,19 @@ Feature: Prepare audio after a video link message
   Scenario: Process one video when its URL also includes playlist context
     Given process mocks are enabled for tool argument checks
     When the user sends "https://www.youtube.com/watch?v=abc&list=xyz" in a private chat
-    Then the yt-dlp mock records "--no-playlist" for metadata and download
-    And the yt-dlp mock records one audio download invocation
+    Then the yt-dlp mock records "--no-playlist" in the single acquisition invocation
+    And the yt-dlp mock records exactly one invocation for this submission
+    And exactly one completed source file exists for this submission
 
   @R5 @R6
   Scenario: Do not expand a playlist-only URL into audio downloads
-    Given the yt-dlp mock returns metadata for a playlist rather than one video
+    Given process mocks are enabled for tool argument checks
+    And the yt-dlp mock returns metadata for a playlist rather than one video
     When the user sends "https://www.youtube.com/playlist?list=xyz" in a private chat
     Then the bot replies with "This link is not a supported video."
-    And the yt-dlp mock records no audio download invocation
+    And the yt-dlp mock records exactly one invocation for this submission
+    And that invocation contains pre-download guards for live streams, positive available duration and playlist entries
+    And this submission produces no ffmpeg, Whisper inference or Ollama chat request
 
   @R6 @R10
   Scenario Outline: Report a download without a completed source file
@@ -260,15 +284,10 @@ Feature: Prepare audio after a video link message
       |                           | Could not process this video. Please try again later. |
 
   @R9
-  Scenario Outline: Explain sign-in failures at either yt-dlp stage
-    Given the yt-dlp mock for "<stage>" exits with code 1 and stderr "Please sign in"
+  Scenario: Explain sign-in failures from the single yt-dlp acquisition
+    Given the yt-dlp mock for "acquisition" exits with code 1 and stderr "Please sign in"
     When the user sends "http://videos.example/video" in a private chat
     Then the bot replies with "This video is private or needs a sign-in."
-
-    Examples:
-      | stage    |
-      | metadata |
-      | download |
 
   @R7
   Scenario: Report conversion without the expected WAV
