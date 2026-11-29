@@ -448,12 +448,16 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: T8, TD5, TD7
   - Files: `media/YtDlpClient.java`, `job/PipelineService.java`, `job/JobFailure.java`, `config/*`, `SPEC.md` (env var list), `docs/host-setup.md`, `.env.example`, tests, `src/features`
 
-- [ ] **TD18 [debt]: Chunks straight from the source in one ffmpeg run** (S)
+- [~] **TD18 [debt]: Chunks straight from the source in one ffmpeg run** (S)
   - Why: review 2026-11-26, finding 10. The source becomes one full WAV, which is then copied into chunks: about 690 MB of extra disk for a 3-hour video.
-  - Acceptance: one ffmpeg command writes the 16 kHz mono WAV chunks directly from the source; no full-length WAV is written. Chunk length, naming and transcript results stay the same.
-  - Verify: `./mvnw verify` (chunk arguments in unit tests; existing transcription scenarios pass).
+  - Type: technical task (owner, 2026-11-29): Architect, Analyst (updates the existing scenarios that check `audio.wav`), Developer, Tester (updates their steps in `src/it`), both reviewers. No new scenarios.
+  - Acceptance:
+    - One ffmpeg command writes the 16 kHz mono pcm_s16le WAV chunks straight from the source; no full-length WAV is written.
+    - Chunk length (600 s), naming (`chunks/chunk-NNN.wav`) and transcript results stay the same.
+    - Scenarios in T8, T9, T11, T19 that check `audio.wav` are rewritten to check the chunks; they still pass.
+  - Verify: `./mvnw verify` (chunk arguments in unit tests; existing transcription scenarios pass); `./mvnw verify -Pmutation`.
   - Depends on: T8
-  - Files: `media/Ffmpeg*`, `media/ChunkSplitter.java`, `job/PipelineService.java`, tests
+  - Files: `media/FfmpegRunner.java`, `media/ChunkSplitter.java`, `job/PipelineService.java`, `transcript/TranscriptionClient.java`, `src/features` (T8, T9, T11, T19), `src/it`, tests
 
 - [ ] **TD19 [debt]: Limit pending access requests** (S)
   - Why: review 2026-11-26, finding 3. Every new account's `/start` adds a stored request and a message to the owner; the rate limit is per user only.
