@@ -45,7 +45,11 @@ class BotUpdateHandlerTest {
   void setUp() {
     access =
         new AccessService(
-            new AccessStore(dir.resolve("allowed-users.json")), OWNER, Duration.ofHours(24), clock);
+            new AccessStore(dir.resolve("allowed-users.json")),
+            OWNER,
+            Duration.ofHours(24),
+            2,
+            clock);
     access.allow(ALLOWED, "ann", OWNER);
     handler = new BotUpdateHandler(gateway, access, urls, deliveries);
   }
@@ -177,6 +181,45 @@ class BotUpdateHandlerTest {
             "Your request is already waiting for the owner.");
     assertThat(sentTo(OWNER)).hasSize(1);
     assertThat(access.pending()).hasSize(1);
+  }
+
+  @Test
+  void startAtTheLimitGetsTheRefusalOncePerMinuteAndNothingIsStoredOrSent() {
+    handler.handle(update(message("private", 11L, 201, "/start")));
+    handler.handle(update(message("private", 12L, 202, "/start")));
+    int ownerMessages = sentTo(OWNER).size();
+
+    handler.handle(update(message("private", 9L, STRANGER, "/start")));
+    handler.handle(update(message("private", 9L, STRANGER, "/start")));
+    clock.advance(Duration.ofSeconds(59));
+    handler.handle(update(message("private", 9L, STRANGER, "/start")));
+    clock.advance(Duration.ofSeconds(1));
+    handler.handle(update(message("private", 9L, STRANGER, "/start")));
+
+    assertThat(sentTo(9L))
+        .extracting(RecordingGateway.Sent::html)
+        .containsExactly(
+            "Too many access requests right now, please try again later.",
+            "Too many access requests right now, please try again later.");
+    assertThat(sentTo(9L)).allSatisfy(sent -> assertThat(sent.buttons()).isEmpty());
+    assertThat(sentTo(OWNER)).hasSize(ownerMessages);
+    assertThat(access.pending()).extracting(p -> p.id()).containsExactly(201L, 202L);
+  }
+
+  @Test
+  void aFreedPlaceAdmitsTheNextStartEvenInsideTheRefusalMinute() {
+    handler.handle(update(message("private", 11L, 201, "/start")));
+    handler.handle(update(message("private", 12L, 202, "/start")));
+    handler.handle(update(message("private", 9L, STRANGER, "/start")));
+    access.deny(201, OWNER);
+
+    handler.handle(update(message("private", 9L, STRANGER, "/start")));
+
+    assertThat(sentTo(9L))
+        .extracting(RecordingGateway.Sent::html)
+        .last()
+        .isEqualTo("Access requested. The owner will review it.");
+    assertThat(access.pending()).extracting(p -> p.id()).containsExactly(202L, (long) STRANGER);
   }
 
   @Test

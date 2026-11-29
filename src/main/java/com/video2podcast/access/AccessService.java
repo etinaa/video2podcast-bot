@@ -35,6 +35,9 @@ public class AccessService {
 
     /** The user was denied recently and may ask again at {@code until}. */
     record CoolingDown(Instant until) implements RequestOutcome {}
+
+    /** The limit of waiting requests is reached; nothing was stored. */
+    record TooManyRequests() implements RequestOutcome {}
   }
 
   /** The result of {@link #deny}. */
@@ -47,15 +50,18 @@ public class AccessService {
   private final AccessStore store;
   private final long ownerId;
   private final Duration cooldown;
+  private final int maxPendingRequests;
   private final Clock clock;
   private final Map<Long, Instant> lastRefusal = new HashMap<>();
 
   private AccessState state;
 
-  public AccessService(AccessStore store, long ownerId, Duration cooldown, Clock clock) {
+  public AccessService(
+      AccessStore store, long ownerId, Duration cooldown, int maxPendingRequests, Clock clock) {
     this.store = store;
     this.ownerId = ownerId;
     this.cooldown = cooldown;
+    this.maxPendingRequests = maxPendingRequests;
     this.clock = clock;
     this.state = store.load();
   }
@@ -84,7 +90,10 @@ public class AccessService {
     return findPending(userId);
   }
 
-  /** Stores an access request from an unknown user, unless one is pending or cooling down. */
+  /**
+   * Stores an access request from an unknown user, unless one is pending, cooling down or the
+   * pending limit is reached.
+   */
   public synchronized RequestOutcome requestAccess(
       long userId, String username, String displayName) {
     if (isAllowed(userId)) {
@@ -103,6 +112,15 @@ public class AccessService {
             .findFirst();
     if (until.isPresent()) {
       return new RequestOutcome.CoolingDown(until.get());
+    }
+    int waiting = state.pending().size();
+    if (waiting >= maxPendingRequests) {
+      LOG.info(
+          "Access request from user {} refused: too many pending requests ({} pending, limit {})",
+          userId,
+          waiting,
+          maxPendingRequests);
+      return new RequestOutcome.TooManyRequests();
     }
     PendingRequest request = new PendingRequest(userId, username, displayName, now, null);
     List<PendingRequest> pending = new ArrayList<>(state.pending());

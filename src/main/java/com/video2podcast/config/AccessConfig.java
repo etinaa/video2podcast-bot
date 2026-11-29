@@ -22,6 +22,10 @@ public class AccessConfig {
   @Bean
   AccessService accessService(AccessStore store, AppProperties props, Clock clock) {
     return new AccessService(
-        store, props.telegram().adminUserId(), props.access().requestCooldown(), clock);
+        store,
+        props.telegram().adminUserId(),
+        props.access().requestCooldown(),
+        props.access().maxPendingRequests(),
+        clock);
   }
 }

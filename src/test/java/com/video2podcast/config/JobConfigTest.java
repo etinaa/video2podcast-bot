@@ -38,7 +38,7 @@ class JobConfigTest {
   private AppProperties props() {
     return new AppProperties(
         new AppProperties.Telegram("123:abc", 1L, true, ""),
-        new AppProperties.Access(Path.of("a.json"), Duration.ofHours(24)),
+        new AppProperties.Access(Path.of("a.json"), Duration.ofHours(24), 20),
         new AppProperties.Ollama("http://localhost:11434", "m", 8192, Duration.ofMinutes(10)),
         new AppProperties.Whisper("http://localhost:8081", Duration.ofMinutes(10)),
         new AppProperties.Jobs(

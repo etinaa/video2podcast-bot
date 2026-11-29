@@ -19,7 +19,13 @@ public record AppProperties(
   /** {@code apiUrl} overrides the Telegram Bot API base URL (blank means the real API). */
   public record Telegram(String botToken, long adminUserId, boolean enabled, String apiUrl) {}
 
-  public record Access(Path file, Duration requestCooldown) {}
+  public record Access(Path file, Duration requestCooldown, int maxPendingRequests) {
+    public Access {
+      if (maxPendingRequests < 1) {
+        throw new IllegalArgumentException("MAX_PENDING_REQUESTS must be at least 1");
+      }
+    }
+  }
 
   /**
    * {@code numCtx} is sent as {@code options.num_ctx} on every request; {@code timeout} is how long

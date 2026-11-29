@@ -68,7 +68,11 @@ class TranscriptButtonTest {
   void setUp() throws IOException {
     AccessService access =
         new AccessService(
-            new AccessStore(dir.resolve("allowed-users.json")), OWNER, Duration.ofHours(24), clock);
+            new AccessStore(dir.resolve("allowed-users.json")),
+            OWNER,
+            Duration.ofHours(24),
+            20,
+            clock);
     access.allow(USER, "ann", OWNER);
     access.allow(202, "bob", OWNER);
     store = new JobStore(dir.resolve("work"), clock);

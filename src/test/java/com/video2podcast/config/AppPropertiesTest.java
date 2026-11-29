@@ -63,6 +63,38 @@ class AppPropertiesTest {
   }
 
   @Test
+  void pendingRequestLimitDefaultsToTwenty() {
+    assertThat(props.access().maxPendingRequests()).isEqualTo(20);
+  }
+
+  @Test
+  void pendingRequestLimitMustBePositive() {
+    assertThat(new AppProperties.Access(Path.of("a"), Duration.ofHours(1), 1).maxPendingRequests())
+        .isEqualTo(1);
+    for (int bad : new int[] {0, -1}) {
+      assertThatThrownBy(() -> new AppProperties.Access(Path.of("a"), Duration.ofHours(1), bad))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("MAX_PENDING_REQUESTS");
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(
+      strings = {"0", "-3", "1.5", "abc", "", "  ", "99999999999"})
+  void badPendingRequestLimitValuesFailTheBinding(String value) {
+    var binder =
+        new org.springframework.boot.context.properties.bind.Binder(
+            new org.springframework.boot.context.properties.source.MapConfigurationPropertySource(
+                java.util.Map.of(
+                    "app.access.file", "a.json",
+                    "app.access.request-cooldown", "PT24H",
+                    "app.access.max-pending-requests", value)));
+
+    assertThatThrownBy(() -> binder.bindOrCreate("app.access", AppProperties.Access.class))
+        .isInstanceOf(org.springframework.boot.context.properties.bind.BindException.class);
+  }
+
+  @Test
   void accessServiceKnowsTheConfiguredOwner() {
     assertThat(accessService.isOwner(42L)).isTrue();
     assertThat(accessService.isAllowed(43L)).isFalse();

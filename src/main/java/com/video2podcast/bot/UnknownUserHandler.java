@@ -54,6 +54,8 @@ class UnknownUserHandler {
               "Your request was declined. You can ask again after "
                   + UNTIL.format(cooling.until())
                   + ".");
+      case RequestOutcome.TooManyRequests _ ->
+          replyLimited(sender, "Too many access requests right now, please try again later.");
       case RequestOutcome.AlreadyAllowed _ ->
           gateway.sendMessage(sender.chatId(), helpText, List.of());
     }

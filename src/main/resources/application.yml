@@ -11,6 +11,7 @@ app:
   access:
     file: ${ACCESS_FILE:/data/allowed-users.json}
     request-cooldown: ${ACCESS_REQUEST_COOLDOWN:PT24H}
+    max-pending-requests: ${MAX_PENDING_REQUESTS:20}
   ollama:
     base-url: ${OLLAMA_BASE_URL:http://host.containers.internal:11434}
     model: ${OLLAMA_MODEL:qwen3:32b}

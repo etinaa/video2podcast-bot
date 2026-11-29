@@ -45,7 +45,7 @@ class AdminCommandsTest {
   }
 
   private AccessService newAccess() {
-    return new AccessService(new AccessStore(file), OWNER, Duration.ofHours(24), clock);
+    return new AccessService(new AccessStore(file), OWNER, Duration.ofHours(24), 10_000, clock);
   }
 
   // --- request notification ---

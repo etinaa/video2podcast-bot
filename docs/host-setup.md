@@ -136,6 +136,10 @@ When Whisper or Ollama is down, the bot keeps the link instead of failing it. Th
 - `DEFERRED_RETRY_INTERVAL` (default `PT2H`): the wait between two retry passes, also before the first pass after a start.
 - `DEFERRED_MAX_ATTEMPTS` (default `12`, at least 1): retries per link before the bot tells the user to send it again; 12 at two hours is about 24 hours.
 
+### Pending access requests (TD19)
+
+`MAX_PENDING_REQUESTS` (default `20`; a positive integer, anything else, including an empty value, stops the bot at start) is the most access requests that may wait for the owner. Beyond it a new user's `/start` gets "Too many access requests right now, please try again later." (at most one per minute per user), nothing is stored and the owner gets no message. Approve or deny requests to free places. Lowering the limit below the current number of requests removes none of them; new users are refused until the count is below the limit. The refusal is logged as `Access request from user <id> refused: too many pending requests`.
+
 ### Bot check by YouTube (TD22)
 
 Sometimes YouTube refuses a download with "Sign in to confirm you're not a bot", and the same link works a few minutes later. The bot treats this as its own failure (not "private"): the job waits and runs `yt-dlp` again in the same job, quietly (the status message keeps "Downloading…"). `BOT_CHECK_RETRY_PAUSES` (default `PT30S,PT1M,PT2M`) lists the waits before each retry: comma-separated ISO-8601 durations, here three retries and 3.5 minutes at most; an empty value turns the quick retries off; a negative duration stops the bot at start. The retries hold the single job worker, so other users' jobs wait behind them.
