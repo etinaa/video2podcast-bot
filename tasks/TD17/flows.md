@@ -34,7 +34,7 @@ sequenceDiagram
   YC->>YC: duration > limit -> JobFailure.tooLong(limit)
   YC-->>YC: remove source.* (none)
 ```
-The same shape gives `UNSUPPORTED` for a live stream, a collection or a missing duration (same checks, same order as today). No bytes were downloaded.
+A collection is recognised by the `v2p-playlist` line of the same run (the entry is skipped before the metadata print, so there is no `v2p-meta`). The same shape gives `UNSUPPORTED` for a live stream, a collection or a missing duration (same checks, same order as today). No bytes were downloaded.
 
 ## Failure: file larger than the limit, size known
 
