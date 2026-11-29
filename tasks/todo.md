@@ -459,12 +459,18 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: T8
   - Files: `media/FfmpegRunner.java`, `media/ChunkSplitter.java`, `job/PipelineService.java`, `transcript/TranscriptionClient.java`, `src/features` (T8, T9, T11, T19), `src/it`, tests
 
-- [ ] **TD19 [debt]: Limit pending access requests** (S)
+- [~] **TD19 [debt]: Limit pending access requests** (S)
   - Why: review 2026-11-26, finding 3. Every new account's `/start` adds a stored request and a message to the owner; the rate limit is per user only.
-  - Acceptance: at most `MAX_PENDING_REQUESTS` (default 20) pending requests. Beyond it a new user gets "Too many access requests right now, please try again later.", nothing is stored and the owner gets no message (owner, 2026-11-26).
-  - Verify: `./mvnw verify` (unit test for the limit; functional test for the reply).
+  - Type: product task (owner, 2026-11-29): full team.
+  - Acceptance:
+    - At most `MAX_PENDING_REQUESTS` (default 20; a positive integer, any other value stops the bot at start) pending requests. Beyond it a new user's `/start` gets "Too many access requests right now, please try again later.", nothing is stored and the owner gets no message (owner, 2026-11-26).
+    - That reply is rate-limited like the refusal: at most one per minute per user; extra `/start` messages are ignored silently (owner, 2026-11-29).
+    - Not affected: a user who already has a pending request (their `/start` still re-sends a failed owner notification), allowed users, the owner, users in the deny cooldown.
+    - When a request is approved or denied, a place frees up and the next new `/start` is accepted.
+    - The refused request is logged (user id, no name).
+  - Verify: `./mvnw verify` (unit test for the limit; functional test for the reply); `./mvnw verify -Pmutation`.
   - Depends on: T4, T6
-  - Files: `access/AccessService.java`, `bot` (reply), config, tests
+  - Files: `access/AccessService.java`, `bot` (reply), config, `SPEC.md`, tests
 
 - [ ] **TD20 [debt]: Find and fix flaky tests** (S)
   - Why: in TD13 the first mutation run stopped on "1 tests did not pass without mutation" (PIT did not name the test; `JobQueueTest` printed a "boom" stack trace). In T19 the T9 scenario "Each attempt receives a fresh answer wait" timed out once while two Maven runs overlapped, and passed alone.
