@@ -347,7 +347,6 @@ public class BoundedDownloadSteps {
     w.send(url);
   }
 
-  @Then("user 202 receives {string}")
   public void secondReply(String reply) {
     w.finishOne();
     assertThat(w.calls("sendMessage"))

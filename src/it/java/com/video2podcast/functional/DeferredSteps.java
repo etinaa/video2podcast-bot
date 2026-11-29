@@ -426,7 +426,6 @@ public class DeferredSteps {
     h.queuedTerminal(d.target, "Failed.");
   }
 
-  @Then("^user (101) receives \"([^\"]+)\"$")
   public void error(long user, String text) {
     h.message(user, text);
   }

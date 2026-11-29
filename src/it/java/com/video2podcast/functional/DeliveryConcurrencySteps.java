@@ -470,7 +470,6 @@ public class DeliveryConcurrencySteps {
     assertThat(w.admin).isEqualTo(user);
   }
 
-  @Given("user {long} has a pending access request with owner notification message {int}")
   public void pending(long user, int message) {
     c().update(Updates.privateMessage(user, "/start"));
     assertThat(message).isEqualTo(803);

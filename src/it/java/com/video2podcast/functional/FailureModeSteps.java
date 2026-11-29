@@ -10,6 +10,7 @@ import java.util.*;
 public class FailureModeSteps {
   final FailureModeWorld h;
   final PipelineWorld w;
+  @org.springframework.beans.factory.annotation.Autowired PendingAccessWorld capacity;
 
   public FailureModeSteps(FailureModeWorld world) {
     h = world;
@@ -129,7 +130,6 @@ public class FailureModeSteps {
   }
 
   @When("a fresh bot application starts against the local HTTP mocks")
-  @When("a fresh bot application starts with that access file")
   public void start() {
     h.start();
   }
@@ -227,6 +227,14 @@ public class FailureModeSteps {
   @When(
       "^user (\\d+) sends \"([^\"]*)\" in a private chat(?: after startup| before the held responses are released| before the PT24H cooldown ends)?$")
   public void send(long user, String text) {
+    if (capacity != null && capacity.app.active) {
+      try {
+        capacity.submit(user, text, false);
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+      return;
+    }
     if (w.health == null) {
       w.send(text, "private", user);
       return;
@@ -678,7 +686,6 @@ public class FailureModeSteps {
     h.callback(202, data, id);
   }
 
-  @Then("that callback produces only answerCallbackQuery with {string}")
   public void callbackOnly(String text) {
     var calls =
         w.events.stream()
@@ -715,12 +722,10 @@ public class FailureModeSteps {
 
   @Then("^startup sends no duplicate owner notification for user 303$")
   @Then("the second startup sends no duplicate owner notification for user 303")
-  @Then("no new access request notification is sent to the owner for user 303")
   public void noNotification() {
     assertThat(h.notifications()).isEmpty();
   }
 
-  @Then("the access file still records user 303's pending request with message id {int}")
   public void pendingId(int id) {
     assertThat(h.request().path("requestMessageId").asInt()).isEqualTo(id);
   }
@@ -728,10 +733,13 @@ public class FailureModeSteps {
   @When(
       "^the owner taps \"([^\"]*)\"(?: again)? on (?:the original private|private) message (\\d+)$")
   public void ownerTap(String data, int id) throws Exception {
+    if (capacity != null && capacity.app.active) {
+      new PendingAccessSteps(capacity).callback(data, id);
+      return;
+    }
     h.callback(1, data, id);
   }
 
-  @Then("user 303 receives {string}")
   public void applicantMessage(String text) {
     h.message(303, text);
   }
@@ -743,7 +751,6 @@ public class FailureModeSteps {
     assertThat(h.allowed(303)).isEqualTo(Boolean.parseBoolean(allowed));
   }
 
-  @Then("the access file has no pending request for user 303")
   public void noPending() {
     assertThat(h.access().path("pending").valueStream())
         .noneMatch(n -> n.path("id").asLong() == 303);
@@ -754,7 +761,6 @@ public class FailureModeSteps {
     assertThat(h.allowed(303)).isFalse();
   }
 
-  @Then("the access file allows user 303")
   public void allowed() {
     assertThat(h.allowed(303)).isTrue();
   }
@@ -784,14 +790,10 @@ public class FailureModeSteps {
     else assertThat(h.request().hasNonNull("requestMessageId")).isFalse();
   }
 
-  @Then(
-      "the access file still records user 303's pending request without a notification message id")
   public void stillMissing() {
     assertThat(h.request().hasNonNull("requestMessageId")).isFalse();
   }
 
-  @Then(
-      "^the Telegram mock receives (?:one retried|a successful) owner notification for user 303 with Approve and Deny buttons$")
   public void notified() throws Exception {
     h.settleUpdates();
     if (h.expectUnavailableStartup) {
@@ -803,7 +805,6 @@ public class FailureModeSteps {
         .contains("access:approve:303", "access:deny:303");
   }
 
-  @Then("its successful message id is persisted in the access file")
   public void notificationId() {
     assertThat(h.request().path("requestMessageId").asInt())
         .isEqualTo(w.responseIds.get(h.notifications().getLast()));
@@ -821,7 +822,6 @@ public class FailureModeSteps {
     pendingId(id);
   }
 
-  @Given("the Telegram mock rejects the next owner notification with HTTP 500")
   public void rejectOwner() {
     w.reject =
         n ->
@@ -829,7 +829,6 @@ public class FailureModeSteps {
                 && n.path("text").asText().startsWith("Access request from ");
   }
 
-  @When("the Telegram mock begins accepting owner notifications")
   public void acceptOwner() {
     w.events.clear();
     w.reject = n -> false;
