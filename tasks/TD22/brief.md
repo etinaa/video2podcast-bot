@@ -12,3 +12,6 @@
 
 ## Agreed task
 See TD22 in `tasks/todo.md`. The number of quick retries and their pauses are the Architect's choice ("3 after 1, 3, 5 minutes" is an example).
+
+## Design review decisions
+6. Q (orchestrator, design review): the quick retries hold the single job worker for up to 9 minutes (1, 3, 5 min). A: shorter pauses, default 30 s, 1 min, 2 min (`BOT_CHECK_RETRY_PAUSES=PT30S,PT1M,PT2M`); the rest as designed.
