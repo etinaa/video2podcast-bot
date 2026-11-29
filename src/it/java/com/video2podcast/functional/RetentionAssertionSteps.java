@@ -279,7 +279,7 @@ public class RetentionAssertionSteps {
   @Then("that live job's source and transcription input files remain on disk")
   public void liveFiles() throws Exception {
     r().liveUnchanged();
-    assertThat(r().liveBefore.keySet()).contains("source.m4a", "audio.wav", "chunks/chunk-000.wav");
+    assertThat(r().liveBefore.keySet()).contains("source.m4a", "chunks/chunk-000.wav");
   }
 
   @Then("no Telegram failure message is sent for that live job")

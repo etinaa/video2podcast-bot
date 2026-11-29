@@ -80,10 +80,13 @@ public class MediaAssertionSteps {
         .allSatisfy(c -> assertThat(c).contains(s));
   }
 
-  @Then("{string}, {string} and {string} are nonempty files in the job directory")
-  public void nonemptyFiles(String a, String b, String c) throws Exception {
+  @Then("{string} and {string} are nonempty files in the job directory")
+  public void nonemptyFiles(String a, String b) throws Exception {
     w.awaitHeld(w.whisperHold);
-    for (String p : List.of(a, b, c)) assertThat(Files.size(w.job().resolve(p))).isPositive();
+    for (String p : List.of(a, b)) {
+      assertThat(w.job().resolve(p)).isRegularFile();
+      assertThat(Files.size(w.job().resolve(p))).isPositive();
+    }
   }
 
   @Then("the job directory contains exactly one completed source file named {string}")
@@ -109,6 +112,13 @@ public class MediaAssertionSteps {
     hash(s, "mp4");
   }
 
+  @Then("{string} has the same hash as the downloaded source")
+  public void sourceHash(String file) throws Exception {
+    w.awaitHeld(w.whisperHold);
+    assertThat(PipelineWorld.digest(w.job().resolve(file)))
+        .isEqualTo(PipelineWorld.digest(w.media.get(w.lastUrl).file()));
+  }
+
   void hash(String s, String ext) throws Exception {
     Path p = w.job().resolve(s);
     assertThat(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(p)))
@@ -117,28 +127,122 @@ public class MediaAssertionSteps {
                 .digest(Files.readAllBytes(MediaFixtures.recording(w.seconds, ext))));
   }
 
-  @Then("{string} and {string} contain 16000 Hz mono PCM signed 16-bit little-endian audio")
-  public void wavFormat(String a, String b) throws Exception {
+  @Then(
+      "{string} in the job directory contains 16000 Hz mono PCM signed 16-bit little-endian audio")
+  public void wavFormat(String file) throws Exception {
     w.awaitHeld(w.whisperHold);
-    for (String p : List.of(a, b)) {
-      try (var audio =
-          javax.sound.sampled.AudioSystem.getAudioInputStream(w.job().resolve(p).toFile())) {
-        var f = audio.getFormat();
-        assertThat(f.getSampleRate()).isEqualTo(16000);
-        assertThat(f.getChannels()).isEqualTo(1);
-        assertThat(f.getSampleSizeInBits()).isEqualTo(16);
-        assertThat(f.isBigEndian()).isFalse();
-        assertThat(f.getEncoding()).isEqualTo(javax.sound.sampled.AudioFormat.Encoding.PCM_SIGNED);
-      }
+    assertWavFormat(w.job().resolve(file));
+  }
+
+  private static void assertWavFormat(Path file) throws Exception {
+    assertThat(file).isRegularFile();
+    assertThat(Files.size(file)).isPositive();
+    try (var audio = javax.sound.sampled.AudioSystem.getAudioInputStream(file.toFile())) {
+      var f = audio.getFormat();
+      assertThat(f.getSampleRate()).isEqualTo(16000);
+      assertThat(f.getChannels()).isEqualTo(1);
+      assertThat(f.getSampleSizeInBits()).isEqualTo(16);
+      assertThat(f.isBigEndian()).isFalse();
+      assertThat(f.getEncoding()).isEqualTo(javax.sound.sampled.AudioFormat.Encoding.PCM_SIGNED);
     }
   }
 
   @Then("{string} contains the full recording")
   public void fullRecording(String s) throws Exception {
+    w.awaitHeld(w.whisperHold);
     try (var audio =
         javax.sound.sampled.AudioSystem.getAudioInputStream(w.job().resolve(s).toFile())) {
       assertThat(audio.getFrameLength() / audio.getFormat().getFrameRate())
           .isCloseTo((float) w.seconds, org.assertj.core.data.Offset.offset(0.2f));
+    }
+  }
+
+  @Then("the chunks directory contains no other WAV files")
+  public void onlyChunk() throws Exception {
+    w.awaitHeld(w.whisperHold);
+    try (var paths = Files.list(w.job().resolve("chunks"))) {
+      assertThat(
+              paths
+                  .filter(p -> p.toString().endsWith(".wav"))
+                  .map(p -> p.getFileName().toString())
+                  .toList())
+          .containsExactly("chunk-000.wav");
+    }
+  }
+
+  @Then(
+      "{string}, {string} and {string} contain approximately {int}, {int} and {int} seconds of 16000 Hz mono PCM audio")
+  public void chunkDurations(String a, String b, String c, int first, int second, int last)
+      throws Exception {
+    w.awaitHeld(w.whisperHold);
+    var files = List.of(a, b, c);
+    var seconds = List.of(first, second, last);
+    for (int i = 0; i < files.size(); i++) {
+      Path file = w.job().resolve(files.get(i));
+      assertWavFormat(file);
+      try (var audio = javax.sound.sampled.AudioSystem.getAudioInputStream(file.toFile())) {
+        assertThat(audio.getFrameLength() / audio.getFormat().getFrameRate())
+            .isCloseTo(seconds.get(i).floatValue(), org.assertj.core.data.Offset.offset(0.2f));
+      }
+    }
+    try (var paths = Files.list(w.job().resolve("chunks"))) {
+      assertThat(paths.map(p -> "chunks/" + p.getFileName()).toList())
+          .containsExactlyInAnyOrderElementsOf(files);
+    }
+  }
+
+  @Then(
+      "concatenating their decoded audio in filename order reproduces the downloaded source decoded as 16000 Hz mono PCM signed 16-bit little-endian audio without dropped or duplicated intervals")
+  public void continuousAudio() throws Exception {
+    w.awaitHeld(w.whisperHold);
+    // Test-only references live outside work/<jobId>; neither is a pipeline intermediate.
+    Path reference = Files.createTempFile(w.root, "source-reference-", ".pcm");
+    Path joined = Files.createTempFile(w.root, "joined-chunks-", ".pcm");
+    try {
+      MediaFixtures.run(
+          List.of(
+              "ffmpeg",
+              "-nostdin",
+              "-hide_banner",
+              "-loglevel",
+              "error",
+              "-y",
+              "-i",
+              w.media.get(w.lastUrl).file().toString(),
+              "-vn",
+              "-ar",
+              "16000",
+              "-ac",
+              "1",
+              "-c:a",
+              "pcm_s16le",
+              "-f",
+              "s16le",
+              reference.toString()));
+      List<Path> chunks;
+      try (var paths = Files.list(w.job().resolve("chunks"))) {
+        chunks =
+            paths
+                .filter(p -> p.getFileName().toString().matches("chunk-\\d{3}\\.wav"))
+                .sorted()
+                .toList();
+      }
+      assertThat(chunks).hasSize(3);
+      try (var output = Files.newOutputStream(joined)) {
+        for (Path chunk : chunks) {
+          assertWavFormat(chunk);
+          try (var audio = javax.sound.sampled.AudioSystem.getAudioInputStream(chunk.toFile())) {
+            audio.transferTo(output);
+          }
+        }
+      }
+      assertThat(Files.size(reference)).isPositive();
+      assertThat(Files.mismatch(reference, joined))
+          .as("decoded source and ordered chunk samples are byte-identical")
+          .isEqualTo(-1);
+    } finally {
+      Files.deleteIfExists(reference);
+      Files.deleteIfExists(joined);
     }
   }
 
@@ -149,25 +253,26 @@ public class MediaAssertionSteps {
     assertMultipartBytes(e, Files.readAllBytes(w.job().resolve(s)));
   }
 
-  @Then("the ffmpeg mock records separate source and output path arguments")
-  public void separateArgs() {
-    w.awaitHeld(w.whisperHold);
-    var c =
-        w.commands.stream()
-            .filter(a -> PipelineWorld.stage(a).equals("WAV"))
-            .findFirst()
-            .orElseThrow();
-    assertThat(c.get(c.indexOf("-i") + 1)).isEqualTo(w.job().resolve("source.m4a").toString());
-    assertThat(c.getLast()).isEqualTo(w.job().resolve("audio.wav").toString());
+  @Then(
+      "the ffmpeg mock records exactly one invocation reading {string} and writing {string} as separate path arguments")
+  public void separateArgs(String source, String output) {
+    if (w.whisperHold != null) w.awaitHeld(w.whisperHold);
+    else w.done();
+    var c = chunkCommand();
+    assertThat(c.get(c.indexOf("-i") + 1)).isEqualTo(w.job().resolve(source).toString());
+    assertThat(c.getLast()).isEqualTo(w.job().resolve(output).toString());
+    assertThat(c).containsSubsequence("-f", "segment");
+  }
+
+  private List<String> chunkCommand() {
+    var commands = w.commands.stream().filter(c -> c.getFirst().equals("ffmpeg")).toList();
+    assertThat(commands).as("one source-to-chunks ffmpeg invocation").hasSize(1);
+    return commands.getFirst();
   }
 
   @Then("the ffmpeg mock records {string}, {string}, {string} and {string} as options and values")
   public void wavOptions(String a, String b, String c, String d) {
-    var command =
-        w.commands.stream()
-            .filter(x -> PipelineWorld.stage(x).equals("WAV"))
-            .findFirst()
-            .orElseThrow();
+    var command = chunkCommand();
     for (String s : List.of(a, b, c, d)) assertThat(command).containsSubsequence(s.split(" "));
   }
 
@@ -177,16 +282,13 @@ public class MediaAssertionSteps {
         .isEqualTo(Files.readAllBytes(MediaFixtures.wav()));
   }
 
-  @Then("the ffmpeg mock records a segment duration of {int} seconds and audio stream copy")
-  public void segment(int n) {
+  @Then("the ffmpeg mock records a segment duration of {int} seconds and audio codec {string}")
+  public void segment(int n, String codec) {
     w.done();
-    var c =
-        w.commands.stream()
-            .filter(a -> PipelineWorld.stage(a).equals("split"))
-            .findFirst()
-            .orElseThrow();
+    var c = chunkCommand();
     assertThat(c).containsSubsequence("-segment_time", "" + n);
-    assertThat(c).containsSubsequence("-c", "copy");
+    assertThat(c).containsSubsequence("-c:a", codec);
+    assertThat(c).doesNotContain("copy");
   }
 
   @Then("^the Whisper mock receives (\\d+) POST requests? to \"([^\"]+)\"$")
@@ -284,12 +386,20 @@ public class MediaAssertionSteps {
     assertThat(w.job().resolve(s)).doesNotExist();
   }
 
-  @Then("{string}, {string} and every chunk remain unchanged")
-  public void temporaryRetained(String a, String b) throws Exception {
+  @Then("{string} and every chunk remain unchanged")
+  public void temporaryRetained(String a) throws Exception {
     assertThat(w.whisperHold.release.getCount()).isOne();
-    for (String p : List.of(a, b, "chunks/chunk-000.wav", "chunks/chunk-001.wav"))
+    for (String p : List.of(a, "chunks/chunk-000.wav", "chunks/chunk-001.wav"))
       assertThat(w.job().resolve(p)).isRegularFile();
     hash(a, "m4a");
+    assertThat(w.audioSnapshot.keySet()).contains(w.job().resolve(a));
+    try (var chunks = Files.list(w.job().resolve("chunks"))) {
+      assertThat(chunks.filter(Files::isRegularFile).toList())
+          .containsExactlyInAnyOrderElementsOf(
+              w.audioSnapshot.keySet().stream()
+                  .filter(p -> p.getParent().equals(w.job().resolve("chunks")))
+                  .toList());
+    }
     for (var snapshot : w.audioSnapshot.entrySet())
       assertThat(PipelineWorld.digest(snapshot.getKey())).isEqualTo(snapshot.getValue());
   }
@@ -401,6 +511,7 @@ public class MediaAssertionSteps {
       assertThat(retained.dir.resolve(file)).doesNotExist();
       return;
     }
+    if (w.whisperHold != null) w.awaitHeld(w.whisperHold);
     PipelineWorld.until(() -> assertThat(w.job().resolve(file)).doesNotExist());
   }
 

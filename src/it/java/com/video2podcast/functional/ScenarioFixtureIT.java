@@ -136,8 +136,24 @@ class ScenarioFixtureIT {
       assertThat(entries.get(0).path("url").asText())
           .isEqualTo("http://videos.example/t11-refusal");
       assertThat(w.commands.stream().map(PipelineWorld::stage).toList())
-          .containsExactly("download", "WAV", "split");
+          .containsExactly("download", "chunks");
       assertThat(w.calls("editMessageText")).anyMatch(e -> e.text().equals("Transcribing 1/1…"));
+      assertThat(w.service("ollama")).isEmpty();
+      assertThat(w.dirs()).isEmpty();
+    }
+  }
+
+  @Test
+  void noChunkFixtureFailsAtFfmpegAfterDownloadingTheSource() throws Exception {
+    try (PipelineWorld w = new PipelineWorld()) {
+      w.begin();
+      new PipelineSetupSteps(w).missingChunks();
+      w.send("http://videos.example/no-chunks");
+      assertThat(w.finishOne().text()).isEqualTo("Failed.");
+      w.reply("Could not process this video. Please try again later.");
+      assertThat(w.commands.stream().map(PipelineWorld::stage).toList())
+          .containsExactly("download", "chunks");
+      assertThat(w.service("whisper")).isEmpty();
       assertThat(w.service("ollama")).isEmpty();
       assertThat(w.dirs()).isEmpty();
     }

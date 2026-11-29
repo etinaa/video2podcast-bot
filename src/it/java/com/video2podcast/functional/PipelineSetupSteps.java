@@ -31,9 +31,9 @@ public class PipelineSetupSteps {
   }
 
   @Given(
-      "^WireMock serves (?:an ffmpeg-generated|a media page with a separate ffmpeg-generated|a media page with only an ffmpeg-generated) (\\d+) second (?:combined )?(m4a|mp4)(?: recording| audio track| combined mp4 video with sound| video with sound) at \"([^\"]+)\"$")
+      "^WireMock serves (?:an ffmpeg-generated|a media page with a separate ffmpeg-generated|a media page with only an ffmpeg-generated) (\\d+) second (?:combined )?(m4a|mp4|WebM)(?: recording| audio track| combined mp4 video with sound| video with sound) at \"([^\"]+)\"$")
   public void media(long seconds, String ext, String url) throws Exception {
-    w.fixture(seconds, ext, url);
+    w.fixture(seconds, ext.toLowerCase(Locale.ROOT), url);
   }
 
   @Given(
@@ -364,8 +364,8 @@ public class PipelineSetupSteps {
   }
 
   @Given("the ffmpeg mock creates an output fixture at {string} with exit code 0")
-  public void wav(String s) {
-    assertThat(s).isEqualTo("audio.wav");
+  public void chunkFixture(String s) {
+    assertThat(s).isEqualTo("chunks/chunk-000.wav");
     w.fake = true;
   }
 
@@ -707,8 +707,8 @@ public class PipelineSetupSteps {
     else if (s.contains("live stream"))
       metadataJson("{\"title\":\"Live\",\"duration\":300,\"is_live\":true}");
     else if (s.contains("yt-dlp download")) badProcess("download", w.stderr);
-    else if (s.contains("ffmpeg WAV")) badProcess("WAV", w.stderr);
-    else if (s.contains("ffmpeg split")) badProcess("split", w.stderr);
+    // Older scenarios name the former stages; both now fail the one chunk-producing run.
+    else if (s.contains("ffmpeg WAV") || s.contains("ffmpeg split")) badProcess("chunks", w.stderr);
     else if (s.contains("download timeout")) timeout("download");
     else if (s.contains("empty speech")) w.defaultWhisper = Answer.json("{\"text\":\"\"}");
     else if (s.contains("Whisper")) {

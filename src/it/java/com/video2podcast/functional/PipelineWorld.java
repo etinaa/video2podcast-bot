@@ -357,8 +357,9 @@ public class PipelineWorld implements AutoCloseable {
       Files.createDirectories(out.getParent());
       if (stage.equals("download")) {
         if (bounded != null) return bounded.acquire(original, watchdog);
-        if (metadata != null && missing != null) return new ProcessResult(0, fakeMetadata(), "");
-        if (missing != null) {
+        if (metadata != null && missing != null && !missing.equals("chunks"))
+          return new ProcessResult(0, fakeMetadata(), "");
+        if (missing != null && !missing.equals("chunks")) {
           if (!missing.equals("no files"))
             Files.writeString(
                 out.getParent()
@@ -369,10 +370,7 @@ public class PipelineWorld implements AutoCloseable {
               MediaFixtures.recording(1, "m4a"),
               out.getParent().resolve("source.m4a"),
               StandardCopyOption.REPLACE_EXISTING);
-      } else if (stage.equals("WAV")) {
-        if (!"audio.wav".equals(missing))
-          Files.copy(MediaFixtures.wav(), out, StandardCopyOption.REPLACE_EXISTING);
-      } else if (!"chunks".equals(missing))
+      } else if (stage.equals("chunks") && !"chunks".equals(missing))
         for (int i = 0; i < (splitThree ? 3 : 1); i++)
           Files.copy(
               MediaFixtures.wav(),
@@ -401,7 +399,9 @@ public class PipelineWorld implements AutoCloseable {
   static String stage(List<String> args) {
     return args.getFirst().equals("yt-dlp")
         ? (args.contains("--skip-download") ? "metadata" : "download")
-        : (args.contains("-segment_time") ? "split" : "WAV");
+        : (args.contains("-f") && args.get(args.indexOf("-f") + 1).equals("segment")
+            ? "chunks"
+            : "encode");
   }
 
   static Path output(List<String> args) {

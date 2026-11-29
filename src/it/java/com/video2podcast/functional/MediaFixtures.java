@@ -41,7 +41,8 @@ final class MediaFixtures {
               "libx264",
               "-pix_fmt",
               "yuv420p"));
-    args.addAll(List.of("-c:a", "aac", "-b:a", "8k", out.toString()));
+    args.addAll(
+        List.of("-c:a", ext.equals("webm") ? "libopus" : "aac", "-b:a", "8k", out.toString()));
     Path temporary = Files.createTempFile(dir, "generating-", "." + ext);
     args.set(args.size() - 1, temporary.toString());
     try {
