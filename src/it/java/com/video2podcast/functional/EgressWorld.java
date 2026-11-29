@@ -67,9 +67,10 @@ final class EgressWorld implements AutoCloseable {
     return lookups.getOrDefault(host, new AtomicInteger()).get();
   }
 
-  ProcessResult run(List<String> args, Duration timeout) {
-    if (!args.getFirst().equals("yt-dlp") || !PipelineWorld.stage(args).equals(networkStage)) {
-      return pipeline.run(args, timeout);
+  ProcessResult run(
+      List<String> args, Duration timeout, java.util.function.Supplier<JobFailure> watchdog) {
+    if (!args.getFirst().equals("yt-dlp")) {
+      return pipeline.run(args, timeout, watchdog);
     }
     pipeline.commands.add(List.copyOf(args));
     try {
@@ -93,7 +94,11 @@ final class EgressWorld implements AutoCloseable {
         if (networkStage.equals("download")) {
           Files.copy(MediaFixtures.recording(1, "m4a"), partial.resolveSibling("source.m4a"));
         }
-        return new ProcessResult(0, "{\"title\":\"Example talk\",\"duration\":300}", "");
+        if (networkStage.equals("metadata")) {
+          Path source = PipelineWorld.output(args).getParent().resolve("source.m4a");
+          Files.copy(MediaFixtures.recording(1, "m4a"), source);
+        }
+        return new ProcessResult(0, "v2p-meta {\"title\":\"Example talk\",\"duration\":300}", "");
       }
       return new ProcessResult(1, "", "download failed");
     } catch (IOException e) {

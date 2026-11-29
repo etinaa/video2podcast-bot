@@ -163,7 +163,7 @@ public class TranscriptWorld implements AutoCloseable {
                       : retention != null
                           ? retention::run
                           : audio == null
-                              ? (command, timeout) -> {
+                              ? (command, timeout, watchdog) -> {
                                 throw new AssertionError(
                                     "Transcript tap invoked a media process: " + command);
                               }

@@ -29,10 +29,10 @@ public class MediaAssertionSteps {
   }
 
   @Then(
-      "the yt-dlp mock records the complete URL as one final argument immediately after {string} for metadata and download")
+      "the yt-dlp mock records the complete URL as one final argument immediately after {string} in the single acquisition invocation")
   public void bothUrl(String marker) {
     w.done();
-    assertThat(w.commands.stream().filter(c -> c.getFirst().equals("yt-dlp"))).hasSize(2);
+    assertThat(w.commands.stream().filter(c -> c.getFirst().equals("yt-dlp"))).hasSize(1);
     urlArgument(w.lastUrl, marker);
   }
 
@@ -72,11 +72,11 @@ public class MediaAssertionSteps {
         .noneMatch(c -> c.contains("aac") || c.stream().anyMatch(a -> a.endsWith("out.m4a")));
   }
 
-  @Then("the yt-dlp mock records {string} for metadata and download")
+  @Then("the yt-dlp mock records {string} in the single acquisition invocation")
   public void playlistOptions(String s) {
     w.done();
     assertThat(w.commands.stream().filter(c -> c.getFirst().equals("yt-dlp")).toList())
-        .hasSize(2)
+        .hasSize(1)
         .allSatisfy(c -> assertThat(c).contains(s));
   }
 

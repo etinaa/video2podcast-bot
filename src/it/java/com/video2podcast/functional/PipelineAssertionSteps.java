@@ -416,6 +416,10 @@ public class PipelineAssertionSteps {
 
   @Then("no working directory for this submission remains")
   public void noWork() {
+    if (w.bounded != null) {
+      new BoundedDownloadSteps(w).cleanup();
+      return;
+    }
     if (!w.calls("editMessageText").isEmpty()) w.finishOne();
     assertThat(w.dirs()).isEmpty();
   }

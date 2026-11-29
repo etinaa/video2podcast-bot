@@ -136,7 +136,7 @@ class ScenarioFixtureIT {
       assertThat(entries.get(0).path("url").asText())
           .isEqualTo("http://videos.example/t11-refusal");
       assertThat(w.commands.stream().map(PipelineWorld::stage).toList())
-          .containsExactly("metadata", "download", "WAV", "split");
+          .containsExactly("download", "WAV", "split");
       assertThat(w.calls("editMessageText")).anyMatch(e -> e.text().equals("Transcribing 1/1…"));
       assertThat(w.service("ollama")).isEmpty();
       assertThat(w.dirs()).isEmpty();

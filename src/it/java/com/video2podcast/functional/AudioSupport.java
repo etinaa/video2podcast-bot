@@ -162,7 +162,8 @@ final class AudioSupport implements AutoCloseable {
     return PipelineWorld.json(r.stdout());
   }
 
-  ProcessResult run(List<String> original, Duration timeout) {
+  ProcessResult run(
+      List<String> original, Duration timeout, java.util.function.Supplier<JobFailure> watchdog) {
     try {
       var args = new ArrayList<>(original);
       if (args.getFirst().equals("yt-dlp")) {
@@ -192,14 +193,14 @@ final class AudioSupport implements AutoCloseable {
             resize(out, firstSize);
           } else {
             // Following a forced overflow, generate the successful second output with real ffmpeg.
-            ProcessResult result = new DefaultProcessRunner().run(args, timeout);
+            ProcessResult result = new DefaultProcessRunner().run(args, timeout, watchdog);
             if (result.exitCode() == 0) encodedBytes = Files.readAllBytes(out);
             return result;
           }
           return new ProcessResult(0, "", "");
         }
       }
-      return new DefaultProcessRunner().run(args, timeout);
+      return new DefaultProcessRunner().run(args, timeout, watchdog);
     } catch (java.io.IOException e) {
       throw new IllegalStateException(e);
     }

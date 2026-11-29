@@ -320,6 +320,7 @@ public class PipelineSetupSteps {
   public void metadataJson(String s) {
     w.fake = true;
     w.metadata = s;
+    w.missing = "no files";
   }
 
   @Given("the yt-dlp mock returns metadata for a playlist rather than one video")

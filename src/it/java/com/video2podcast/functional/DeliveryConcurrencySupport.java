@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.github.tomakehurst.wiremock.http.Request;
 import com.github.tomakehurst.wiremock.http.ResponseDefinition;
+import com.video2podcast.job.JobFailure;
 import com.video2podcast.media.ProcessResult;
 import java.nio.file.*;
 import java.time.Duration;
@@ -44,13 +45,14 @@ final class DeliveryConcurrencySupport implements AutoCloseable {
     this.w = w;
   }
 
-  ProcessResult run(List<String> args, Duration timeout) {
+  ProcessResult run(
+      List<String> args, Duration timeout, java.util.function.Supplier<JobFailure> watchdog) {
     if (args.getFirst().equals("ffprobe")
         || (args.getFirst().equals("ffmpeg") && args.getLast().endsWith("out.m4a"))) {
       w.retention.commands.add(List.copyOf(args));
-      return w.audio.run(args, timeout);
+      return w.audio.run(args, timeout, watchdog);
     }
-    return w.retention.run(args, timeout);
+    return w.retention.run(args, timeout, watchdog);
   }
 
   void seedAccess() {

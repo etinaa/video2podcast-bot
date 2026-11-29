@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.video2podcast.job.JobFailure;
 import com.video2podcast.media.DefaultProcessRunner;
 import com.video2podcast.media.ProcessResult;
 import java.nio.file.*;
@@ -71,14 +72,11 @@ final class RetentionSupport {
     w.before.putAll(restartBefore);
   }
 
-  ProcessResult run(List<String> args, Duration timeout) {
+  ProcessResult run(
+      List<String> args, Duration timeout, java.util.function.Supplier<JobFailure> watchdog) {
     commands.add(List.copyOf(args));
     try {
       if (args.getFirst().equals("yt-dlp")) {
-        if (PipelineWorld.stage(args).equals("metadata"))
-          // --print omits absent fields: a single video has no playlist_index or collection _type.
-          return new ProcessResult(
-              0, "{\"title\":\"Earlier video\",\"duration\":60,\"is_live\":false}", "");
         Path source = Path.of(args.get(args.indexOf("-o") + 1).replace("%(ext)s", "m4a"));
         liveDir = source.getParent();
         if (holdDownload) {
@@ -88,8 +86,10 @@ final class RetentionSupport {
         }
         if (failDownload) return new ProcessResult(1, "", "download fixture failed");
         Files.copy(w.audio.source, source, StandardCopyOption.REPLACE_EXISTING);
+        return new ProcessResult(
+            0, "v2p-meta {\"title\":\"Earlier video\",\"duration\":60,\"is_live\":false}", "");
       } else if (args.getFirst().equals("ffprobe")) {
-        return new DefaultProcessRunner().run(args, timeout);
+        return new DefaultProcessRunner().run(args, timeout, watchdog);
       } else if (args.getFirst().equals("ffmpeg")) {
         String output = args.getLast();
         Path target = Path.of(output.replace("%03d", "000"));

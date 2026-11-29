@@ -227,6 +227,10 @@ public class FailureModeSteps {
   @When(
       "^user (\\d+) sends \"([^\"]*)\" in a private chat(?: after startup| before the held responses are released| before the PT24H cooldown ends)?$")
   public void send(long user, String text) {
+    if (w.health == null) {
+      w.send(text, "private", user);
+      return;
+    }
     if (!text.startsWith("/")) w.user = user;
     h.send(user, text);
   }
@@ -307,6 +311,10 @@ public class FailureModeSteps {
   @Then(
       "this submission produces a queued acknowledgement and a summary with both download buttons")
   public void summary() {
+    if (w.health == null) {
+      new BoundedDownloadSteps(w).success();
+      return;
+    }
     h.summary(w.user);
     new PipelineAssertionSteps(w).buttons("Download audio", "Download transcript");
     assertThat(h.messages(w.user)).anyMatch(e -> e.text().startsWith("Queued:"));
@@ -508,16 +516,28 @@ public class FailureModeSteps {
 
   @Given("user 101 has a retained unexpired published job with audio and transcript files")
   public void retained() throws Exception {
+    if (w.health == null) {
+      new BoundedDownloadSteps(w).retained();
+      return;
+    }
     h.retained();
   }
 
   @Given("user 202 is allowed and has a distinct private chat")
   public void allow202() {
+    if (w.health == null) {
+      new BoundedDownloadSteps(w).secondUser();
+      return;
+    }
     h.start();
   }
 
   @Given("snapshots of user 101's job files and the access file have been recorded")
   public void snapshot() throws Exception {
+    if (w.health == null) {
+      new BoundedDownloadSteps(w).snapshots();
+      return;
+    }
     try (var paths = Files.walk(h.retained)) {
       for (Path p : paths.filter(Files::isRegularFile).toList())
         h.snapshots.put(p, Files.readAllBytes(p));
@@ -527,6 +547,10 @@ public class FailureModeSteps {
 
   @Then("user 101's retained files and the access file match their snapshots")
   public void unchanged() throws Exception {
+    if (w.health == null) {
+      new BoundedDownloadSteps(w).unchanged();
+      return;
+    }
     for (var e : h.snapshots.entrySet())
       assertThat(Files.readAllBytes(e.getKey())).containsExactly(e.getValue());
     accessUnchanged();

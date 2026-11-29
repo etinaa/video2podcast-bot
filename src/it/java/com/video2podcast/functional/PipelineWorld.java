@@ -41,11 +41,14 @@ import org.springframework.context.annotation.Primary;
 /** Scenario-owned application and external fixtures. No processing service is invoked by steps. */
 public class PipelineWorld implements AutoCloseable {
   static final ObjectMapper JSON = new ObjectMapper();
-  static final String TAGS = "@T8 or @T9 or @T10 or @T11 or @TD2 or @T18 or @T19";
+  static final String TAGS = "@T8 or @T9 or @T10 or @T11 or @TD2 or @T18 or @T19 or @TD17";
   static final Duration WAIT = Duration.ofSeconds(30);
   final List<Event> events = new CopyOnWriteArrayList<>();
   final List<List<String>> commands = new CopyOnWriteArrayList<>();
   ProcessRunner processOverride;
+  BoundedDownloadSupport bounded;
+  final List<Duration> processTimeouts = new CopyOnWriteArrayList<>();
+  final Set<ProcessHandle> toolProcesses = ConcurrentHashMap.newKeySet();
   // Resolve fixture names without public DNS. The connector maps checked public addresses to the
   // local media server; the production egress proxy still performs its real policy checks.
   HostResolver resolver = PipelineWorld::fixtureAddresses;
@@ -59,6 +62,7 @@ public class PipelineWorld implements AutoCloseable {
   final List<ProcessWindow> processWindows = new CopyOnWriteArrayList<>();
   String privateMetadataUrl;
   final Map<String, String> properties = new LinkedHashMap<>();
+  final Map<String, Object> environment = new LinkedHashMap<>();
   final Map<Event, byte[]> expectedWavs = new ConcurrentHashMap<>();
   final Map<Path, byte[]> audioSnapshot = new ConcurrentHashMap<>();
   final Map<Event, Long> responseReady = new ConcurrentHashMap<>();
@@ -146,6 +150,12 @@ public class PipelineWorld implements AutoCloseable {
     context =
         new SpringApplicationBuilder(Video2PodcastApplication.class, Fixtures.class)
             .initializers(c -> {
+              if (!environment.isEmpty())
+                c.getEnvironment()
+                    .getPropertySources()
+                    .addFirst(
+                        new org.springframework.core.env.SystemEnvironmentPropertySource(
+                            "scenarioEnvironment", environment));
               if (health != null) health.attachLogs();
               c.getBeanFactory().registerSingleton("pipelineFixtureClock", clock);
               c.getBeanFactory()
@@ -154,6 +164,10 @@ public class PipelineWorld implements AutoCloseable {
                       processOverride == null ? (ProcessRunner) this::run : processOverride);
               c.getBeanFactory().registerSingleton("pipelineFixtureResolver", resolver);
               c.getBeanFactory().registerSingleton("pipelineFixtureConnector", connector);
+              if (bounded != null && bounded.schedule != null) {
+                bounded.schedule.initialize();
+                c.getBeanFactory().registerSingleton("taskScheduler", bounded.schedule);
+              }
               if (deferred != null) {
                 deferred.schedule.initialize();
                 c.getBeanFactory().registerSingleton("taskScheduler", deferred.schedule);
@@ -264,10 +278,10 @@ public class PipelineWorld implements AutoCloseable {
       fixture(e.getValue().seconds, e.getValue().ext, e.getKey());
   }
 
-  ProcessResult run(List<String> original, Duration limit) {
+  ProcessResult run(List<String> original, Duration limit, Supplier<JobFailure> watchdog) {
     long began = System.nanoTime();
     try {
-      return runCommand(original, limit);
+      return runCommand(original, limit, watchdog);
     } finally {
       processWindows.add(new ProcessWindow(began, System.nanoTime()));
     }
@@ -284,7 +298,8 @@ public class PipelineWorld implements AutoCloseable {
 
   record ProcessWindow(long start, long end) {}
 
-  private ProcessResult runCommand(List<String> original, Duration limit) {
+  private ProcessResult runCommand(
+      List<String> original, Duration limit, Supplier<JobFailure> watchdog) {
     if (refuseWhisperDuringWork) {
       refuseWhisperDuringWork = false;
       whisper.stop();
@@ -295,13 +310,16 @@ public class PipelineWorld implements AutoCloseable {
     }
     if (health != null) health.process(original);
     commands.add(List.copyOf(original));
+    processTimeouts.add(limit);
     String stage = stage(original);
     try {
-      if (stage.equals("metadata")
+      if (stage.equals("download")
           && privateMetadataUrl != null
           && original.contains(privateMetadataUrl))
         return new ProcessResult(1, "", "This video is private");
-      if (stage.equals(failStage)) {
+      if (stage.equals(failStage)
+          || (stage.equals("download")
+              && Set.of("metadata", "acquisition").contains(failStage == null ? "" : failStage))) {
         if (stage.equals("download")) {
           Path dir = output(original).getParent();
           Files.createDirectories(dir);
@@ -313,7 +331,21 @@ public class PipelineWorld implements AutoCloseable {
       if (!fake) {
         var args = new ArrayList<>(original);
         if (args.getFirst().equals("yt-dlp")) args.add(1, "--ignore-config");
-        ProcessResult result = new DefaultProcessRunner().run(args, limit);
+        ProcessResult result =
+            new DefaultProcessRunner()
+                .run(
+                    args,
+                    limit,
+                    () -> {
+                      if (bounded != null && original.getFirst().equals("yt-dlp"))
+                        ProcessHandle.current()
+                            .descendants()
+                            .forEach(h -> {
+                              toolProcesses.add(h);
+                              h.descendants().forEach(toolProcesses::add);
+                            });
+                      return watchdog.get();
+                    });
         Files.writeString(
             root.resolve("process.log"),
             stage + "\n" + result.stdout() + "\n" + result.stderr() + "\n",
@@ -321,14 +353,11 @@ public class PipelineWorld implements AutoCloseable {
             StandardOpenOption.APPEND);
         return result;
       }
-      if (stage.equals("metadata"))
-        return new ProcessResult(
-            0,
-            metadata != null ? metadata : stringify(Map.of("title", title, "duration", seconds)),
-            "");
       Path out = output(original);
       Files.createDirectories(out.getParent());
       if (stage.equals("download")) {
+        if (bounded != null) return bounded.acquire(original, watchdog);
+        if (metadata != null && missing != null) return new ProcessResult(0, fakeMetadata(), "");
         if (missing != null) {
           if (!missing.equals("no files"))
             Files.writeString(
@@ -349,10 +378,24 @@ public class PipelineWorld implements AutoCloseable {
               MediaFixtures.wav(),
               out.getParent().resolve("chunk-%03d.wav".formatted(i)),
               StandardCopyOption.REPLACE_EXISTING);
-      return new ProcessResult(0, "", "");
+      return new ProcessResult(0, stage.equals("download") ? fakeMetadata() : "", "");
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
+  }
+
+  private String fakeMetadata() {
+    if (metadata != null) {
+      try {
+        var node = JSON.readTree(metadata);
+        if (node != null && Set.of("playlist", "multi_video").contains(node.path("_type").asText()))
+          return "v2p-playlist {\"_type\":\"playlist\"}";
+      } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+        // Malformed tool text is deliberately passed through for the application's parser.
+      }
+    }
+    return "v2p-meta "
+        + (metadata != null ? metadata : stringify(Map.of("title", title, "duration", seconds)));
   }
 
   static String stage(List<String> args) {
@@ -664,6 +707,7 @@ public class PipelineWorld implements AutoCloseable {
   @Override
   public void close() {
     active = false;
+    if (bounded != null) bounded.close();
     holds.forEach(h -> h.release.countDown());
     if (context != null) {
       try {

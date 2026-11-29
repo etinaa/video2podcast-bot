@@ -98,14 +98,14 @@ class EgressGuardIT {
       InetAddress[] publicAnswer = {EgressWorld.PUBLIC};
       InetAddress[] internalAnswer = {EgressWorld.INTERNAL};
       if (stage.equals("metadata")) world.answer("rebind.test", publicAnswer, internalAnswer);
-      else world.answer("rebind.test", publicAnswer, publicAnswer, internalAnswer);
+      else world.answer("rebind.test", publicAnswer, internalAnswer);
 
       world.pipeline.send("http://rebind.test/video");
 
       world.unsupported();
       assertThat(world.responses).extracting(EgressHttp.Response::status).containsExactly(403);
       assertThat(world.connections).isEmpty();
-      assertThat(world.lookups("rebind.test")).isEqualTo(stage.equals("metadata") ? 2 : 3);
+      assertThat(world.lookups("rebind.test")).isEqualTo(2);
     }
   }
 
@@ -176,7 +176,7 @@ class EgressGuardIT {
                   .pipeline
                   .context
                   .getBean(YtDlpClient.class)
-                  .downloadAudio("http://public.test/video", directory))
+                  .download("http://public.test/video", directory))
           .isInstanceOfSatisfying(
               JobFailure.class,
               failure -> assertThat(failure.kind()).isEqualTo(JobFailure.Kind.UNSUPPORTED));
@@ -208,7 +208,10 @@ class EgressGuardIT {
               .pipeline
               .context
               .getBean(YtDlpClient.class)
-              .fetchMetadata("http://public.test/video");
+              .download(
+                  "http://public.test/video",
+                  Files.createDirectory(world.pipeline.root.resolve("direct-media")))
+              .metadata();
 
       assertThat(metadata.title()).isEqualTo("Example talk");
       assertThat(world.lookups("public.test")).isEqualTo(2);
@@ -258,7 +261,7 @@ class EgressGuardIT {
   }
 
   @Test
-  void publicLinkStillProducesSummaryWithBothGuardedCommands() throws Exception {
+  void publicLinkStillProducesSummaryWithOneGuardedAcquisition() throws Exception {
     try (var world = new EgressWorld()) {
       world.pipeline.begin();
       world.answer("public.test", new InetAddress[] {EgressWorld.PUBLIC});
@@ -272,13 +275,15 @@ class EgressGuardIT {
       var commands =
           world.pipeline.commands.stream().filter(c -> c.getFirst().equals("yt-dlp")).toList();
       assertThat(commands)
-          .hasSize(2)
+          .hasSize(1)
           .allSatisfy(args -> {
             assertThat(args).containsSubsequence("--downloader", "native", "--hls-prefer-native");
             assertThat(args.get(args.indexOf("--proxy") + 1)).startsWith("http://egress:");
           });
       var download = commands.getLast();
-      assertThat(download).containsSubsequence("--match-filter", "!is_live");
+      assertThat(download)
+          .containsSubsequence(
+              "--match-filters", "!is_live & duration>0 & duration<=10800 & !playlist_index");
       String filter = "[protocol~='^(https?|m3u8|m3u8_native|http_dash_segments)$']";
       assertThat(download.get(download.indexOf("-f") + 1))
           .isEqualTo("bestaudio[ext=m4a]" + filter + "/bestaudio" + filter + "/best" + filter);

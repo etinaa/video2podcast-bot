@@ -42,9 +42,8 @@ class MetadataProjectionIT {
       assertThat(world.summaries()).isEmpty();
       assertThat(world.service("whisper")).isEmpty();
       assertThat(world.service("ollama")).isEmpty();
-      assertThat(world.commands.stream().filter(c -> PipelineWorld.stage(c).equals("download")))
-          .as("collection must not start an audio download")
-          .isEmpty();
+      assertThat(world.commands.stream().filter(c -> c.getFirst().equals("yt-dlp"))).hasSize(1);
+      world.proxy.verify(0, getRequestedFor(urlPathMatching("/(first|second)\\.m4a")));
       world.noUploads();
     }
   }
