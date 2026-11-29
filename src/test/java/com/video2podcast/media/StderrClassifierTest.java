@@ -48,4 +48,32 @@ class StderrClassifierTest {
     assertThat(StderrClassifier.classify("")).isEqualTo(Kind.FAILED);
     assertThat(StderrClassifier.classify(null)).isEqualTo(Kind.FAILED);
   }
+
+  @Test
+  void botCheckIsItsOwnKindEvenThoughItSaysSignIn() {
+    assertThat(
+            StderrClassifier.classify(
+                "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies"))
+        .isEqualTo(Kind.BOT_CHECK);
+    assertThat(StderrClassifier.classify("Sign in to confirm you\u2019re not a bot"))
+        .isEqualTo(Kind.BOT_CHECK);
+    assertThat(StderrClassifier.classify("CONFIRM YOU'RE NOT A BOT")).isEqualTo(Kind.BOT_CHECK);
+    assertThat(StderrClassifier.classify("confirm youre not a bot")).isEqualTo(Kind.FAILED);
+  }
+
+  @Test
+  void privateMatchesOnlyAsAWordThatIsNotPartOfAPath() {
+    assertThat(StderrClassifier.classify("ERROR: this video is private.")).isEqualTo(Kind.PRIVATE);
+    assertThat(StderrClassifier.classify("Video (private)")).isEqualTo(Kind.PRIVATE);
+    assertThat(StderrClassifier.classify("private")).isEqualTo(Kind.PRIVATE);
+    assertThat(StderrClassifier.classify("Private video. Sign in if you've been granted access"))
+        .isEqualTo(Kind.PRIVATE);
+    assertThat(StderrClassifier.classify("ERROR: cannot write /private/tmp/x"))
+        .isEqualTo(Kind.FAILED);
+    assertThat(StderrClassifier.classify("C:\\private\\x")).isEqualTo(Kind.FAILED);
+    assertThat(StderrClassifier.classify("/var/private")).isEqualTo(Kind.FAILED);
+    assertThat(StderrClassifier.classify("privately held")).isEqualTo(Kind.FAILED);
+    assertThat(StderrClassifier.classify("deprivate")).isEqualTo(Kind.FAILED);
+    assertThat(StderrClassifier.classify("is private/")).isEqualTo(Kind.FAILED);
+  }
 }

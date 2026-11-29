@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.video2podcast.access.AccessService;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -78,9 +79,46 @@ class AppPropertiesTest {
                   Duration.ofHours(1),
                   Duration.ofMinutes(30),
                   Duration.ofMinutes(30),
-                  Duration.ofMinutes(1)))
+                  Duration.ofMinutes(1),
+                  List.of()))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("MAX_DOWNLOAD_SIZE must be a positive size");
     }
+  }
+
+  @Test
+  void botCheckRetryPausesDefaultToThirtySecondsOneAndTwoMinutes() {
+    assertThat(props.jobs().botCheckRetryPauses())
+        .containsExactly(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(2));
+  }
+
+  @Test
+  void botCheckRetryPausesAreCopiedAndNullMeansNone() {
+    List<Duration> source = new java.util.ArrayList<>(List.of(Duration.ZERO));
+    AppProperties.Jobs jobs = jobsWith(source);
+    source.add(Duration.ofSeconds(1));
+
+    assertThat(jobs.botCheckRetryPauses()).containsExactly(Duration.ZERO);
+    assertThat(jobsWith(null).botCheckRetryPauses()).isEmpty();
+    assertThat(jobsWith(List.of()).botCheckRetryPauses()).isEmpty();
+  }
+
+  @Test
+  void aNegativeBotCheckRetryPauseIsRefused() {
+    assertThatThrownBy(() -> jobsWith(List.of(Duration.ofSeconds(1), Duration.ofSeconds(-1))))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("BOT_CHECK_RETRY_PAUSES must not contain a negative duration");
+  }
+
+  private static AppProperties.Jobs jobsWith(List<Duration> pauses) {
+    return new AppProperties.Jobs(
+        Path.of("w"),
+        Duration.ofHours(3),
+        DataSize.ofGigabytes(2),
+        Duration.ofHours(1),
+        Duration.ofMinutes(30),
+        Duration.ofMinutes(30),
+        Duration.ofMinutes(1),
+        pauses);
   }
 }

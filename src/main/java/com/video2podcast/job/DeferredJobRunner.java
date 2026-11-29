@@ -153,7 +153,7 @@ public class DeferredJobRunner {
     if (Thread.currentThread().isInterrupted()) {
       return;
     }
-    if (failure.isServiceOutage()) {
+    if (failure.isDeferrable()) {
       onOutage(job, failure);
       return;
     }

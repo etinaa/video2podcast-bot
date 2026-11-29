@@ -38,7 +38,8 @@ class YtDlpClientTest {
           Duration.ofHours(1),
           Duration.ofMinutes(30),
           Duration.ofMinutes(20),
-          Duration.ofMinutes(1));
+          Duration.ofMinutes(1),
+          List.of());
 
   @TempDir Path dir;
 
@@ -221,7 +222,8 @@ class YtDlpClientTest {
             Duration.ofHours(1),
             Duration.ofSeconds(11),
             Duration.ofSeconds(13),
-            Duration.ofMinutes(1));
+            Duration.ofMinutes(1),
+            List.of());
     FakeProcessRunner at = writing(meta("{\"title\":\"T\",\"duration\":7200}"));
 
     DownloadedMedia media = clientWith(at, jobs).download(URL, dir);
@@ -542,7 +544,8 @@ class YtDlpClientTest {
             Duration.ofHours(1),
             Duration.ofMinutes(30),
             Duration.ofMinutes(20),
-            Duration.ofMinutes(1));
+            Duration.ofMinutes(1),
+            List.of());
     for (int size : new int[] {9, 10}) {
       FakeProcessRunner ok = bytesRunner(size);
       assertThat(clientWith(ok, jobs).download(URL, dir).source()).exists();
@@ -580,7 +583,8 @@ class YtDlpClientTest {
             Duration.ofHours(1),
             Duration.ofMinutes(30),
             Duration.ofMinutes(20),
-            Duration.ofMinutes(1));
+            Duration.ofMinutes(1),
+            List.of());
     List<JobFailure> seen = new java.util.ArrayList<>();
     FakeProcessRunner runner =
         new FakeProcessRunner(
@@ -799,7 +803,8 @@ class YtDlpClientTest {
   void aMarkerInsideALinkStillClassifiesButIsNotLogged() {
     FakeProcessRunner runner =
         FakeProcessRunner.returning(
-            new ProcessResult(1, "", "ERROR: Unable to open https://x.example/private-videos"));
+            new ProcessResult(
+                1, "", "ERROR: Unable to open https://x.example/members-only-videos"));
 
     assertKind(() -> client(runner).download(SECRET_URL, dir), Kind.PRIVATE);
 

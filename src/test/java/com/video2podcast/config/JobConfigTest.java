@@ -48,7 +48,8 @@ class JobConfigTest {
             Duration.ofHours(1),
             Duration.ofMinutes(30),
             Duration.ofMinutes(30),
-            Duration.ofMinutes(1)),
+            Duration.ofMinutes(1),
+            List.of()),
         new AppProperties.Health(Duration.ofSeconds(3)),
         new AppProperties.Deferred(Duration.ofHours(2), 12));
   }

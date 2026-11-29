@@ -136,11 +136,16 @@ public class UrlMessageHandler {
     try {
       pipeline.run(request, new StatusReporter(gateway, request.chatId(), id));
     } catch (JobFailure f) {
-      if (f.isServiceOutage() && tryPark(request, id)) {
+      if (f.isDeferrable() && tryPark(request, id)) {
         parked.set(true);
         // On the worker, before the next task: a retry of this entry cannot run, and so cannot
         // edit the status, until this edit is done.
-        editStatus(request.chatId(), id, DeferredMessages.PARKED);
+        editStatus(
+            request.chatId(),
+            id,
+            f.kind() == JobFailure.Kind.BOT_CHECK
+                ? DeferredMessages.PARKED_BOT_CHECK
+                : DeferredMessages.PARKED);
       } else {
         failure.set(f);
       }

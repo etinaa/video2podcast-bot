@@ -2,6 +2,7 @@ package com.video2podcast.config;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.util.unit.DataSize;
 
@@ -34,7 +35,9 @@ public record AppProperties(
 
   /**
    * {@code maxDownloadSize} is the largest source yt-dlp may write (binary units); {@code
-   * downloadTimeout} bounds the one yt-dlp run, extraction and download together.
+   * downloadTimeout} bounds the one yt-dlp run, extraction and download together; {@code
+   * botCheckRetryPauses} are the waits before each quick retry of a download that YouTube refused
+   * as a bot check (empty: no quick retries).
    */
   public record Jobs(
       Path workDir,
@@ -43,9 +46,16 @@ public record AppProperties(
       Duration retention,
       Duration downloadTimeout,
       Duration ffmpegTimeout,
-      Duration sweepInterval) {
+      Duration sweepInterval,
+      List<Duration> botCheckRetryPauses) {
 
     public Jobs {
+      botCheckRetryPauses =
+          botCheckRetryPauses == null ? List.of() : List.copyOf(botCheckRetryPauses);
+      if (botCheckRetryPauses.stream().anyMatch(Duration::isNegative)) {
+        throw new IllegalArgumentException(
+            "BOT_CHECK_RETRY_PAUSES must not contain a negative duration");
+      }
       if (maxDownloadSize == null || maxDownloadSize.toBytes() <= 0) {
         throw new IllegalArgumentException("MAX_DOWNLOAD_SIZE must be a positive size");
       }

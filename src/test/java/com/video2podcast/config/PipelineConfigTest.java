@@ -27,6 +27,7 @@ import com.video2podcast.transcript.TranscriptionClient;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.util.unit.DataSize;
@@ -46,7 +47,8 @@ class PipelineConfigTest {
             Duration.ofHours(1),
             Duration.ofMinutes(30),
             Duration.ofMinutes(30),
-            Duration.ofMinutes(1)),
+            Duration.ofMinutes(1),
+            List.of()),
         new AppProperties.Health(Duration.ofSeconds(3)),
         new AppProperties.Deferred(Duration.ofHours(2), 12));
   }

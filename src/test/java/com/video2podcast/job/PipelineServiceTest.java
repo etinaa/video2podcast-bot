@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -32,6 +33,7 @@ import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.stubbing.Answer;
 import org.springframework.util.unit.DataSize;
 
 class PipelineServiceTest {
@@ -48,7 +50,8 @@ class PipelineServiceTest {
           RETENTION,
           Duration.ofMinutes(30),
           Duration.ofMinutes(20),
-          Duration.ofMinutes(1));
+          Duration.ofMinutes(1),
+          List.of());
   private static final JobRequest REQUEST = new JobRequest(JOB_ID, 7, 555, URL, CREATED);
 
   @TempDir Path work;
@@ -64,6 +67,8 @@ class PipelineServiceTest {
   private JobStore store;
   private PipelineService pipeline;
   private Path dir;
+  private Answer<DownloadedMedia> okDownload;
+  private final List<Duration> slept = new ArrayList<>();
 
   /** Records the stage reports and the order of the calls. */
   private final JobProgress progress =
@@ -120,12 +125,13 @@ class PipelineServiceTest {
     Path wav = dir.resolve("audio.wav");
     List<Path> chunks =
         List.of(dir.resolve("chunks/chunk-000.wav"), dir.resolve("chunks/chunk-001.wav"));
-    when(ytDlp.download(URL, dir))
-        .thenAnswer(call -> {
+    okDownload =
+        call -> {
           events.add("download");
           Files.writeString(source, "audio");
           return new DownloadedMedia(new VideoMetadata("A talk", Duration.ofSeconds(300)), source);
-        });
+        };
+    when(ytDlp.download(URL, dir)).thenAnswer(okDownload);
     when(ffmpeg.toWav(source, dir)).thenReturn(wav);
     when(ffmpeg.split(wav, dir)).thenReturn(chunks);
     when(transcription.transcribe(eq(dir), eq(chunks), any()))
@@ -421,5 +427,161 @@ class PipelineServiceTest {
 
     assertThat(events).first().isEqualTo("health");
     assertThat(events.get(1)).isEqualTo("downloading");
+  }
+
+  private static AppProperties.Jobs jobsWith(List<Duration> pauses) {
+    return new AppProperties.Jobs(
+        Path.of("w"),
+        Duration.ofHours(3),
+        DataSize.ofGigabytes(2),
+        RETENTION,
+        Duration.ofMinutes(30),
+        Duration.ofMinutes(20),
+        Duration.ofMinutes(1),
+        pauses);
+  }
+
+  private void withPauses(List<Duration> pauses) {
+    pipeline =
+        new PipelineService(
+            ytDlp,
+            ffmpeg,
+            transcription,
+            summary,
+            store,
+            publisher,
+            clock,
+            jobsWith(pauses),
+            health,
+            slept::add);
+  }
+
+  private static JobFailure botCheck() {
+    return JobFailure.of(JobFailure.Kind.BOT_CHECK);
+  }
+
+  @Test
+  void aBotCheckIsRetriedAfterTheConfiguredPausesAndTheJobCompletes() {
+    withPauses(List.of(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(2)));
+    doThrow(botCheck(), botCheck()).doAnswer(okDownload).when(ytDlp).download(URL, dir);
+
+    pipeline.run(REQUEST, progress);
+
+    assertThat(slept).containsExactly(Duration.ofSeconds(30), Duration.ofMinutes(1));
+    verify(ytDlp, org.mockito.Mockito.times(3)).download(URL, dir);
+    assertThat(events)
+        .containsExactly(
+            "downloading",
+            "download",
+            "transcribing 1/2",
+            "transcribing 2/2",
+            "summarizing",
+            "publish");
+    assertThat(store.load(JOB_ID)).isPresent();
+  }
+
+  @Test
+  void aBotCheckThatSurvivesEveryRetryLeavesAndRemovesTheDirectory() {
+    withPauses(List.of(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(2)));
+    JobFailure last = botCheck();
+    doThrow(botCheck(), botCheck(), botCheck(), last).when(ytDlp).download(URL, dir);
+
+    assertThatThrownBy(() -> pipeline.run(REQUEST, progress)).isSameAs(last);
+
+    assertThat(slept)
+        .containsExactly(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(2));
+    verify(ytDlp, org.mockito.Mockito.times(4)).download(URL, dir);
+    assertThat(events).containsExactly("downloading");
+    assertThat(dir).doesNotExist();
+    verify(ffmpeg, never()).toWav(any(), any());
+  }
+
+  @Test
+  void withoutPausesTheFirstBotCheckLeavesAtOnce() {
+    withPauses(List.of());
+    doThrow(botCheck()).when(ytDlp).download(URL, dir);
+
+    assertThatThrownBy(() -> pipeline.run(REQUEST, progress))
+        .isInstanceOfSatisfying(
+            JobFailure.class, f -> assertThat(f.kind()).isEqualTo(JobFailure.Kind.BOT_CHECK));
+
+    assertThat(slept).isEmpty();
+    verify(ytDlp, org.mockito.Mockito.times(1)).download(URL, dir);
+  }
+
+  @Test
+  void anotherFailureDuringARetryEndsTheJobWithItsOwnMessage() {
+    withPauses(List.of(Duration.ofSeconds(30), Duration.ofMinutes(1)));
+    doThrow(botCheck(), JobFailure.of(JobFailure.Kind.PRIVATE)).when(ytDlp).download(URL, dir);
+
+    assertThatThrownBy(() -> pipeline.run(REQUEST, progress))
+        .isInstanceOfSatisfying(
+            JobFailure.class, f -> assertThat(f.kind()).isEqualTo(JobFailure.Kind.PRIVATE));
+
+    assertThat(slept).containsExactly(Duration.ofSeconds(30));
+    verify(ytDlp, org.mockito.Mockito.times(2)).download(URL, dir);
+    assertThat(dir).doesNotExist();
+  }
+
+  @Test
+  void aFailureThatIsNotABotCheckIsNotRetried() {
+    withPauses(List.of(Duration.ofSeconds(30)));
+    doThrow(JobFailure.of(JobFailure.Kind.FAILED)).when(ytDlp).download(URL, dir);
+
+    assertThatThrownBy(() -> pipeline.run(REQUEST, progress)).isInstanceOf(JobFailure.class);
+
+    assertThat(slept).isEmpty();
+    verify(ytDlp, org.mockito.Mockito.times(1)).download(URL, dir);
+  }
+
+  @Test
+  void anInterruptDuringAPauseFailsTheJobKeepsTheFlagAndRemovesTheDirectory() {
+    pipeline =
+        new PipelineService(
+            ytDlp,
+            ffmpeg,
+            transcription,
+            summary,
+            store,
+            publisher,
+            clock,
+            jobsWith(List.of(Duration.ofSeconds(30))),
+            health,
+            duration -> {
+              throw new InterruptedException("stop");
+            });
+    doThrow(botCheck()).when(ytDlp).download(URL, dir);
+
+    try {
+      assertThatThrownBy(() -> pipeline.run(REQUEST, progress))
+          .isInstanceOfSatisfying(
+              JobFailure.class, f -> assertThat(f.kind()).isEqualTo(JobFailure.Kind.FAILED));
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      Thread.interrupted();
+    }
+    verify(ytDlp, org.mockito.Mockito.times(1)).download(URL, dir);
+    assertThat(dir).doesNotExist();
+  }
+
+  @Test
+  void thePublicConstructorWaitsForReal() {
+    PipelineService real =
+        new PipelineService(
+            ytDlp,
+            ffmpeg,
+            transcription,
+            summary,
+            store,
+            publisher,
+            clock,
+            jobsWith(List.of(Duration.ZERO)),
+            health);
+    doThrow(botCheck()).doAnswer(okDownload).when(ytDlp).download(URL, dir);
+
+    real.run(REQUEST, progress);
+
+    verify(ytDlp, org.mockito.Mockito.times(2)).download(URL, dir);
+    assertThat(publisher.sent).isEqualTo(1);
   }
 }

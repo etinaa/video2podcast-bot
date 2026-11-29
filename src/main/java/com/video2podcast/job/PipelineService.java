@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +40,7 @@ public class PipelineService {
   private final Clock clock;
   private final AppProperties.Jobs jobs;
   private final HealthChecks health;
+  private final Pause pause;
 
   public PipelineService(
       YtDlpClient ytDlp,
@@ -50,6 +52,35 @@ public class PipelineService {
       Clock clock,
       AppProperties.Jobs jobs,
       HealthChecks health) {
+    this(
+        ytDlp,
+        ffmpeg,
+        transcription,
+        summary,
+        store,
+        publisher,
+        clock,
+        jobs,
+        health,
+        Thread::sleep);
+  }
+
+  /**
+   * The public constructor delegates here so that SpotBugs does not flag the stored collaborators
+   * as exposed representation (the same shape as {@code DeferredJobRunner}).
+   */
+  PipelineService(
+      YtDlpClient ytDlp,
+      FfmpegRunner ffmpeg,
+      TranscriptionClient transcription,
+      SummaryService summary,
+      JobStore store,
+      SummaryPublisher publisher,
+      Clock clock,
+      AppProperties.Jobs jobs,
+      HealthChecks health,
+      Pause pause) {
+    this.pause = pause;
     this.ytDlp = ytDlp;
     this.ffmpeg = ffmpeg;
     this.transcription = transcription;
@@ -66,7 +97,8 @@ public class PipelineService {
    * every failure the job directory is deleted before the exception leaves.
    *
    * @throws JobFailure the failure of a stage unchanged, {@code SERVICE_UNREACHABLE} or {@code
-   *     SUMMARY_UNREACHABLE} raised before the work starts, or {@code FAILED} for anything else
+   *     SUMMARY_UNREACHABLE} raised before the work starts, {@code BOT_CHECK} when every quick
+   *     retry of the download was refused, or {@code FAILED} for anything else
    */
   public void run(JobRequest request, JobProgress progress) {
     try {
@@ -93,7 +125,7 @@ public class PipelineService {
       throw JobFailure.of(JobFailure.Kind.FAILED, e);
     }
     progress.downloading();
-    DownloadedMedia media = ytDlp.download(request.url(), dir);
+    DownloadedMedia media = download(request, dir);
     VideoMetadata meta = media.metadata();
     Path source = media.source();
     Path wav = ffmpeg.toWav(source, dir);
@@ -126,6 +158,41 @@ public class PipelineService {
     } catch (RuntimeException e) {
       publisher.withdraw(record, messageId, bullets);
       throw e;
+    }
+  }
+
+  /**
+   * One yt-dlp run; after a bot check it waits the next configured pause and runs again, quietly
+   * (the status keeps "Downloading…"). Any other failure, and the last bot check, leave at once.
+   */
+  private DownloadedMedia download(JobRequest request, Path dir) {
+    List<Duration> pauses = jobs.botCheckRetryPauses();
+    for (int i = 0; ; i++) {
+      try {
+        return ytDlp.download(request.url(), dir);
+      } catch (JobFailure failure) {
+        if (failure.kind() != JobFailure.Kind.BOT_CHECK || i >= pauses.size()) {
+          throw failure;
+        }
+        if (LOG.isInfoEnabled()) {
+          LOG.info(
+              "Job {} download refused by a bot check, retry {}/{} in {}",
+              request.jobId(),
+              i + 1,
+              pauses.size(),
+              pauses.get(i));
+        }
+        pauseFor(pauses.get(i));
+      }
+    }
+  }
+
+  private void pauseFor(Duration duration) {
+    try {
+      pause.sleep(duration);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw JobFailure.of(JobFailure.Kind.FAILED, e);
     }
   }
 

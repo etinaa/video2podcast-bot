@@ -22,7 +22,8 @@ public class JobFailure extends RuntimeException {
     SERVICE_UNREACHABLE,
     SUMMARY_UNREACHABLE,
     UNSUPPORTED_LANGUAGE,
-    TOO_LARGE
+    TOO_LARGE,
+    BOT_CHECK
   }
 
   private final Kind kind;
@@ -44,6 +45,11 @@ public class JobFailure extends RuntimeException {
   /** True when Whisper or Ollama (or both) could not be reached, so a later try may succeed. */
   public boolean isServiceOutage() {
     return kind == Kind.SERVICE_UNREACHABLE || kind == Kind.SUMMARY_UNREACHABLE;
+  }
+
+  /** True when a later try may succeed: a service outage or a bot check by YouTube. */
+  public boolean isDeferrable() {
+    return isServiceOutage() || kind == Kind.BOT_CHECK;
   }
 
   /** A failure with the fixed message of {@code kind}; {@code TOO_LONG} uses {@link #tooLong}. */
@@ -121,6 +127,7 @@ public class JobFailure extends RuntimeException {
       case SUMMARY_UNREACHABLE -> "The summary server is unreachable.";
       case UNSUPPORTED_LANGUAGE -> "Only English and Russian videos are supported.";
       case TOO_LARGE -> "The video file is too large.";
+      case BOT_CHECK -> "YouTube temporarily refused the download. Please try again later.";
     };
   }
 

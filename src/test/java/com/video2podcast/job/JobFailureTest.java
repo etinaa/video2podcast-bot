@@ -148,4 +148,26 @@ class JobFailureTest {
     }
     assertThat(JobFailure.of(JobFailure.Kind.TOO_LARGE)).hasMessage("The video file is too large.");
   }
+
+  @Test
+  void aBotCheckIsDeferrableButNotAServiceOutage() {
+    JobFailure failure = JobFailure.of(JobFailure.Kind.BOT_CHECK);
+
+    assertThat(failure)
+        .hasMessage("YouTube temporarily refused the download. Please try again later.");
+    assertThat(failure.isDeferrable()).isTrue();
+    assertThat(failure.isServiceOutage()).isFalse();
+  }
+
+  @Test
+  void onlyOutagesAndBotChecksAreDeferrable() {
+    for (JobFailure.Kind kind : JobFailure.Kind.values()) {
+      boolean expected =
+          kind == JobFailure.Kind.SERVICE_UNREACHABLE
+              || kind == JobFailure.Kind.SUMMARY_UNREACHABLE
+              || kind == JobFailure.Kind.BOT_CHECK;
+      assertThat(JobFailure.of(kind).isDeferrable()).as(kind.name()).isEqualTo(expected);
+    }
+    assertThat(JobFailure.unreachable(true, true).isDeferrable()).isTrue();
+  }
 }

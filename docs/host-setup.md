@@ -136,6 +136,12 @@ When Whisper or Ollama is down, the bot keeps the link instead of failing it. Th
 - `DEFERRED_RETRY_INTERVAL` (default `PT2H`): the wait between two retry passes, also before the first pass after a start.
 - `DEFERRED_MAX_ATTEMPTS` (default `12`, at least 1): retries per link before the bot tells the user to send it again; 12 at two hours is about 24 hours.
 
+### Bot check by YouTube (TD22)
+
+Sometimes YouTube refuses a download with "Sign in to confirm you're not a bot", and the same link works a few minutes later. The bot treats this as its own failure (not "private"): the job waits and runs `yt-dlp` again in the same job, quietly (the status message keeps "Downloading…"). `BOT_CHECK_RETRY_PAUSES` (default `PT30S,PT1M,PT2M`) lists the waits before each retry: comma-separated ISO-8601 durations, here three retries and 3.5 minutes at most; an empty value turns the quick retries off; a negative duration stops the bot at start. The retries hold the single job worker, so other users' jobs wait behind them.
+
+If every retry is refused, the link is parked as in an outage: the status says "YouTube temporarily refused the download. I will try again later.", and the retries use `DEFERRED_RETRY_INTERVAL` and `DEFERRED_MAX_ATTEMPTS`. A deferred retry runs the quick retries again. When the attempts are used up the user gets "We could not process this link. Please send it again later.". If the link cannot be parked, the user gets "YouTube temporarily refused the download. Please try again later.". Any other failure during a retry ends the job with its own message.
+
 The queue is the file `deferred-jobs.json` in the directory of `ACCESS_FILE` (the `data` volume). It survives `podman compose down` and is lost if the volume is removed. It contains user links, so do not share it.
 
 ## Egress proxy and blocked addresses (TD14)

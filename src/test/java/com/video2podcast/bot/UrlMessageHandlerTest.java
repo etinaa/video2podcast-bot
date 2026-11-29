@@ -542,6 +542,37 @@ class UrlMessageHandlerTest {
   }
 
   @Test
+  void aBotCheckParksTheJobWithItsOwnStatusText() throws Exception {
+    doThrow(JobFailure.of(JobFailure.Kind.BOT_CHECK)).when(pipeline).run(any(), any());
+
+    handler.handle(SENDER, URL);
+
+    await(() -> gateway.edits.size() == 1);
+    assertThat(gateway.calls)
+        .containsExactly(
+            "send Queued: position 1",
+            "edit YouTube temporarily refused the download. I will try again later.");
+    verify(deferred).park(any(), org.mockito.ArgumentMatchers.anyInt());
+  }
+
+  @Test
+  void aBotCheckThatCannotBeParkedIsReportedAsAFailure() throws Exception {
+    doThrow(JobFailure.of(JobFailure.Kind.BOT_CHECK)).when(pipeline).run(any(), any());
+    doThrow(new DeferredJobsException("disk", null))
+        .when(deferred)
+        .park(any(), org.mockito.ArgumentMatchers.anyInt());
+
+    handler.handle(SENDER, URL);
+
+    await(() -> gateway.edits.size() == 1);
+    assertThat(gateway.calls)
+        .containsExactly(
+            "send Queued: position 1",
+            "send YouTube temporarily refused the download. Please try again later.",
+            "edit Failed.");
+  }
+
+  @Test
   void anOutageThatCannotBeParkedIsReportedAsAFailure() throws Exception {
     doThrow(JobFailure.of(JobFailure.Kind.SERVICE_UNREACHABLE)).when(pipeline).run(any(), any());
     doThrow(new DeferredJobsException("disk", null))

@@ -137,6 +137,21 @@ class DeferredJobRunnerTest {
   }
 
   @Test
+  void aBotCheckCountsAnAttemptAndGivesUpWithTheSameMessageAsAnOutage() {
+    setUp(2);
+    park("a", "https://v/1");
+    doThrow(JobFailure.of(JobFailure.Kind.BOT_CHECK)).when(pipeline).run(any(), any());
+
+    runner.retry("a");
+    assertThat(jobs.find("a").orElseThrow().attempts()).isEqualTo(1);
+    assertThat(events).isEmpty();
+    runner.retry("a");
+
+    assertThat(jobs.entries()).isEmpty();
+    assertThat(events).containsExactly("gaveUp 555 42");
+  }
+
+  @Test
   void theLastAllowedAttemptGivesUpOnce() {
     setUp(2);
     park("a", "https://v/1");
