@@ -43,7 +43,6 @@ class TranscriptionAssembledTest {
   void setUp() throws IOException {
     server = LoopbackWireMock.start();
     Files.writeString(jobDir.resolve("source.m4a"), "source");
-    Files.writeString(jobDir.resolve("audio.wav"), "wav");
     Files.createDirectory(jobDir.resolve("chunks"));
   }
 
@@ -108,7 +107,6 @@ class TranscriptionAssembledTest {
     assertThat(received()).containsExactly("chunk-000.wav", "chunk-000.wav");
     assertThat(progress).containsExactly("1/2");
     assertThat(jobDir.resolve("transcript.txt")).doesNotExist();
-    assertThat(jobDir.resolve("audio.wav")).exists();
   }
 
   @Test

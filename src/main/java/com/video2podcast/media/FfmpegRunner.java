@@ -13,7 +13,7 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Turns a downloaded source into a 16 kHz mono WAV and cuts it into ten-minute chunks. */
+/** Turns a downloaded source into 16 kHz mono WAV chunks of ten minutes in one ffmpeg run. */
 public class FfmpegRunner {
 
   private static final Logger LOG = LoggerFactory.getLogger(FfmpegRunner.class);
@@ -29,50 +29,15 @@ public class FfmpegRunner {
   }
 
   /**
-   * Creates {@code audio.wav} (16 kHz, mono, pcm_s16le) in {@code jobDir} and returns it.
+   * Writes {@code <jobDir>/chunks/chunk-NNN.wav} (16 kHz, mono, pcm_s16le, ten minutes each, the
+   * last one shorter) straight from {@code source} in one ffmpeg run. Chunks left by an earlier run
+   * are deleted first. No full-length WAV is written.
    *
-   * @throws JobFailure FAILED or TIMEOUT
+   * @return the chunks in name order, never empty
+   * @throws JobFailure FAILED (non-zero exit, no chunk produced, an I/O error on the chunks dir) or
+   *     TIMEOUT
    */
-  public Path toWav(Path source, Path jobDir) {
-    Path wav = jobDir.resolve("audio.wav");
-    try {
-      Files.deleteIfExists(wav);
-    } catch (IOException e) {
-      throw JobFailure.of(JobFailure.Kind.FAILED, e);
-    }
-    run(
-        List.of(
-            "ffmpeg",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            source.toString(),
-            "-vn",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            wav.toString()));
-    if (!nonEmptyFile(wav)) {
-      throw JobFailure.of(JobFailure.Kind.FAILED);
-    }
-    return wav;
-  }
-
-  /**
-   * Splits {@code wav} into {@code <jobDir>/chunks/chunk-NNN.wav} of about ten minutes.
-   *
-   * @return the chunks in order
-   */
-  public List<Path> split(Path wav, Path jobDir) {
-    if (!Files.isRegularFile(wav)) {
-      throw JobFailure.of(JobFailure.Kind.FAILED);
-    }
+  public List<Path> toChunks(Path source, Path jobDir) {
     Path chunksDir = jobDir.resolve("chunks");
     try {
       Files.createDirectories(chunksDir);
@@ -80,7 +45,7 @@ public class FfmpegRunner {
       throw JobFailure.of(JobFailure.Kind.FAILED, e);
     }
     ChunkSplitter.deleteExisting(chunksDir);
-    run(ChunkSplitter.splitArgs(wav, chunksDir));
+    run(ChunkSplitter.chunkArgs(source, chunksDir));
     List<Path> chunks = ChunkSplitter.collect(chunksDir);
     if (chunks.isEmpty()) {
       throw JobFailure.of(JobFailure.Kind.FAILED);

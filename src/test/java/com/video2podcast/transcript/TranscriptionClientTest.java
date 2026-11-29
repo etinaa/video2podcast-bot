@@ -40,7 +40,6 @@ class TranscriptionClientTest {
   @BeforeEach
   void setUp() throws IOException {
     Files.writeString(jobDir.resolve("source.m4a"), "src");
-    Files.writeString(jobDir.resolve("audio.wav"), "wav");
     Path chunks = Files.createDirectory(jobDir.resolve("chunks"));
     c0 = Files.writeString(chunks.resolve("chunk-000.wav"), "0");
     c1 = Files.writeString(chunks.resolve("chunk-001.wav"), "1");
@@ -77,7 +76,6 @@ class TranscriptionClientTest {
     assertThat(transcript).isEqualTo(jobDir.resolve("transcript.txt"));
     assertThat(Files.readString(transcript, StandardCharsets.UTF_8)).isEqualTo("First Last\n");
     assertThat(events).containsExactly("1/3", "2/3", "3/3");
-    assertThat(jobDir.resolve("audio.wav")).doesNotExist();
     assertThat(jobDir.resolve("chunks")).doesNotExist();
     assertThat(jobDir.resolve("source.m4a")).exists();
     verify(whisper, times(1)).transcribe(eq(c1), anyString());
@@ -244,7 +242,6 @@ class TranscriptionClientTest {
     assertThatThrownBy(() -> run(c0)).isInstanceOf(JobFailure.class);
 
     assertThat(Files.readAllBytes(jobDir.resolve("transcript.txt"))).isEqualTo(old);
-    assertThat(jobDir.resolve("audio.wav")).exists();
   }
 
   @Test
@@ -258,7 +255,6 @@ class TranscriptionClientTest {
             JobFailure.class, f -> assertThat(f.kind()).isEqualTo(JobFailure.Kind.NO_SPEECH));
 
     assertThat(Files.readAllBytes(jobDir.resolve("transcript.txt"))).isEqualTo(old);
-    assertThat(jobDir.resolve("audio.wav")).exists();
   }
 
   @Test
@@ -270,7 +266,6 @@ class TranscriptionClientTest {
     assertThatThrownBy(() -> run(c0))
         .isInstanceOfSatisfying(
             JobFailure.class, f -> assertThat(f.kind()).isEqualTo(JobFailure.Kind.FAILED));
-    assertThat(jobDir.resolve("audio.wav")).exists();
     assertThat(c0).exists();
   }
 
@@ -287,7 +282,6 @@ class TranscriptionClientTest {
     Path transcript = run(c0);
 
     assertThat(Files.readString(transcript)).isEqualTo("text\n");
-    assertThat(jobDir.resolve("audio.wav")).doesNotExist();
     assertThat(jobDir.resolve("chunks").resolve("keep.txt")).doesNotExist();
     assertThat(jobDir.resolve("chunks")).exists();
   }
@@ -299,7 +293,6 @@ class TranscriptionClientTest {
     when(whisper.transcribe(eq(c1), anyString()))
         .thenAnswer(inv -> {
           assertThat(jobDir.resolve("transcript.txt")).doesNotExist();
-          assertThat(jobDir.resolve("audio.wav")).hasContent("wav");
           assertThat(c0).hasContent("0");
           assertThat(c1).hasContent("1");
           assertThat(Files.readAllBytes(jobDir.resolve("source.m4a"))).isEqualTo(source);
@@ -331,55 +324,9 @@ class TranscriptionClientTest {
 
     assertThat(Files.isRegularFile(jobDir.resolve("transcript.txt"))).isTrue();
     assertThat(Files.readAllBytes(jobDir.resolve("transcript.txt"))).isEqualTo(old);
-    assertThat(jobDir.resolve("audio.wav")).exists();
     assertThat(c0).exists();
     assertThat(c1).exists();
     assertThat(c2).exists();
-  }
-
-  @Test
-  void anAudioDeletionFailureStillLetsEveryLaterDeletionRun() throws Exception {
-    byte[] source = Files.readAllBytes(jobDir.resolve("source.m4a"));
-    byte[] jobJson = "{\"id\":\"j\"}".getBytes(StandardCharsets.UTF_8);
-    Files.write(jobDir.resolve("job.json"), jobJson);
-    Files.delete(jobDir.resolve("audio.wav"));
-    Path audio = Files.createDirectory(jobDir.resolve("audio.wav"));
-    Files.writeString(audio.resolve("blocker"), "x");
-    when(whisper.transcribe(any(), anyString())).thenReturn(r("secret speech"));
-    ch.qos.logback.classic.Logger logger =
-        (ch.qos.logback.classic.Logger)
-            org.slf4j.LoggerFactory.getLogger(TranscriptionClient.class);
-    ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
-        new ch.qos.logback.core.read.ListAppender<>();
-    appender.start();
-    logger.addAppender(appender);
-
-    Path transcript;
-    try {
-      transcript = run(c0, c1, c2);
-    } finally {
-      logger.detachAppender(appender);
-    }
-
-    assertThat(Files.readString(transcript))
-        .isEqualTo("secret speech secret speech secret speech\n");
-    assertThat(c0).doesNotExist();
-    assertThat(c1).doesNotExist();
-    assertThat(c2).doesNotExist();
-    assertThat(jobDir.resolve("chunks")).doesNotExist();
-    assertThat(audio.resolve("blocker")).exists();
-    assertThat(Files.readAllBytes(jobDir.resolve("source.m4a"))).isEqualTo(source);
-    assertThat(Files.readAllBytes(jobDir.resolve("job.json"))).isEqualTo(jobJson);
-    List<String> warnings =
-        appender.list.stream()
-            .filter(e -> e.getLevel() == ch.qos.logback.classic.Level.WARN)
-            .map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
-            .toList();
-    assertThat(warnings).hasSize(1);
-    assertThat(warnings.get(0))
-        .contains("audio.wav")
-        .doesNotContain(jobDir.toString())
-        .doesNotContain("secret speech");
   }
 
   @Test
@@ -394,12 +341,10 @@ class TranscriptionClientTest {
     run(loose);
 
     assertThat(jobDir.resolve("transcript.txt")).exists();
-    assertThat(jobDir.resolve("audio.wav")).doesNotExist();
   }
 
   private void assertNothingChanged() {
     assertThat(jobDir.resolve("transcript.txt")).doesNotExist();
-    assertThat(jobDir.resolve("audio.wav")).exists();
     assertThat(c0).exists();
     assertThat(c1).exists();
     assertThat(c2).exists();

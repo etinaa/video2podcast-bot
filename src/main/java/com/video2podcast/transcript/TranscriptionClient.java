@@ -27,7 +27,7 @@ public class TranscriptionClient {
 
   /**
    * Transcribes {@code chunks} in order and writes {@code <jobDir>/transcript.txt}. On success
-   * deletes {@code <jobDir>/audio.wav} and {@code <jobDir>/chunks/}; keeps source.*.
+   * deletes {@code <jobDir>/chunks/}; keeps source.*.
    *
    * @param progress called as accept(n, total) before chunk n is first sent (n from 1), once per
    *     chunk, not again on the retry
@@ -94,7 +94,6 @@ public class TranscriptionClient {
   }
 
   private static void deleteTemporaryAudio(Path jobDir) {
-    delete(jobDir.resolve("audio.wav"));
     Path chunkDir = jobDir.resolve("chunks");
     try (Stream<Path> files = Files.list(chunkDir)) {
       files.forEach(TranscriptionClient::delete);

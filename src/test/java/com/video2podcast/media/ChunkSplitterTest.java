@@ -21,18 +21,21 @@ class ChunkSplitterTest {
   }
 
   @Test
-  void segmentArgumentsUseTenMinutes() {
-    List<String> args = ChunkSplitter.splitArgs(Path.of("/w/a.wav"), Path.of("/w/chunks"));
+  void chunkArgumentsEncodeAndSegmentInOneRun() {
+    List<String> args = ChunkSplitter.chunkArgs(Path.of("/w/source.mp4"), Path.of("/w/chunks"));
 
     assertThat(args)
-        .containsSubsequence("-f", "segment", "-segment_time", "600", "-c", "copy")
+        .containsSubsequence(
+            "-i", "/w/source.mp4", "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le")
+        .containsSubsequence("-f", "segment", "-segment_time", "600", "-reset_timestamps", "1")
+        .doesNotContain("copy")
         .endsWith("/w/chunks/chunk-%03d.wav");
     assertThat(ChunkSplitter.SEGMENT_SECONDS).isEqualTo(600);
   }
 
   @Test
-  void splitEscapesPercentInTheOutputPattern() {
-    List<String> args = ChunkSplitter.splitArgs(Path.of("/w/a.wav"), Path.of("/w/50%/chunks"));
+  void chunkEscapesPercentInTheOutputPattern() {
+    List<String> args = ChunkSplitter.chunkArgs(Path.of("/w/a.m4a"), Path.of("/w/50%/chunks"));
 
     assertThat(args.get(args.size() - 1)).isEqualTo("/w/50%%/chunks/chunk-%03d.wav");
   }

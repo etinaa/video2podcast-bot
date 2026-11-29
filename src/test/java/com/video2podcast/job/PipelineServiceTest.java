@@ -122,7 +122,6 @@ class PipelineServiceTest {
             ytDlp, ffmpeg, transcription, summary, store, publisher, clock, JOBS, health);
     dir = store.directory(JOB_ID);
     Path source = dir.resolve("source.m4a");
-    Path wav = dir.resolve("audio.wav");
     List<Path> chunks =
         List.of(dir.resolve("chunks/chunk-000.wav"), dir.resolve("chunks/chunk-001.wav"));
     okDownload =
@@ -132,8 +131,7 @@ class PipelineServiceTest {
           return new DownloadedMedia(new VideoMetadata("A talk", Duration.ofSeconds(300)), source);
         };
     when(ytDlp.download(URL, dir)).thenAnswer(okDownload);
-    when(ffmpeg.toWav(source, dir)).thenReturn(wav);
-    when(ffmpeg.split(wav, dir)).thenReturn(chunks);
+    when(ffmpeg.toChunks(source, dir)).thenReturn(chunks);
     when(transcription.transcribe(eq(dir), eq(chunks), any()))
         .thenAnswer(call -> {
           TranscriptionClient.ProgressListener listener = call.getArgument(2);
@@ -225,7 +223,9 @@ class PipelineServiceTest {
             })
         .when(ytDlp)
         .download(URL, dir);
-    when(ffmpeg.toWav(mp4, dir)).thenReturn(dir.resolve("audio.wav"));
+    when(ffmpeg.toChunks(mp4, dir))
+        .thenReturn(
+            List.of(dir.resolve("chunks/chunk-000.wav"), dir.resolve("chunks/chunk-001.wav")));
 
     pipeline.run(REQUEST, progress);
 
@@ -258,7 +258,7 @@ class PipelineServiceTest {
   @Test
   void anUnexpectedExceptionBecomesAFailedJobWithTheCauseKept() {
     IllegalStateException cause = new IllegalStateException("boom");
-    when(ffmpeg.toWav(any(), any())).thenThrow(cause);
+    when(ffmpeg.toChunks(any(), any())).thenThrow(cause);
 
     assertThatThrownBy(() -> pipeline.run(REQUEST, progress))
         .isInstanceOfSatisfying(
@@ -493,7 +493,7 @@ class PipelineServiceTest {
     verify(ytDlp, org.mockito.Mockito.times(4)).download(URL, dir);
     assertThat(events).containsExactly("downloading");
     assertThat(dir).doesNotExist();
-    verify(ffmpeg, never()).toWav(any(), any());
+    verify(ffmpeg, never()).toChunks(any(), any());
   }
 
   @Test

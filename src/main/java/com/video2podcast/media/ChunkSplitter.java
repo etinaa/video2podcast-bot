@@ -11,7 +11,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.regex.Pattern;
 
-/** The pure part of splitting: the ffmpeg segment arguments and the list of produced chunks. */
+/**
+ * The pure part of chunking: the ffmpeg arguments that write the chunks and the list of produced
+ * chunks.
+ */
 final class ChunkSplitter {
 
   static final int SEGMENT_SECONDS = 600;
@@ -20,7 +23,7 @@ final class ChunkSplitter {
 
   private ChunkSplitter() {}
 
-  static List<String> splitArgs(Path wav, Path chunksDir) {
+  static List<String> chunkArgs(Path source, Path chunksDir) {
     // ffmpeg reads % in the output pattern as a format marker; %% is a literal percent sign.
     String pattern = chunksDir.toString().replace("%", "%%") + "/chunk-%03d.wav";
     return List.of(
@@ -31,13 +34,20 @@ final class ChunkSplitter {
         "error",
         "-y",
         "-i",
-        wav.toString(),
+        source.toString(),
+        "-vn",
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
         "-f",
         "segment",
         "-segment_time",
         String.valueOf(SEGMENT_SECONDS),
-        "-c",
-        "copy",
+        "-reset_timestamps",
+        "1",
         pattern);
   }
 

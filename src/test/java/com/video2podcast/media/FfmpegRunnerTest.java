@@ -53,18 +53,30 @@ class FfmpegRunnerTest {
   }
 
   @Test
-  void toWavCommandAndResult() {
+  void toChunksCommandAndOrderedResult() {
     Path source = dir.resolve("source.m4a");
-    Path wav = dir.resolve("audio.wav");
+    Path chunks = dir.resolve("chunks");
+    write(chunks.resolve("chunk-009.wav"), "stale");
+    write(chunks.resolve("keep.txt"), "other");
     FakeProcessRunner runner =
         new FakeProcessRunner((args, timeout) -> {
-          write(wav, "RIFF");
+          assertThat(chunks.resolve("chunk-009.wav")).doesNotExist();
+          write(chunks.resolve("chunk-002.wav"), "c");
+          write(chunks.resolve("chunk-000.wav"), "a");
+          write(chunks.resolve("chunk-001.wav"), "b");
           return ok();
         });
 
-    Path result = new FfmpegRunner(runner, JOBS).toWav(source, dir);
+    List<Path> result = new FfmpegRunner(runner, JOBS).toChunks(source, dir);
 
-    assertThat(result).isEqualTo(wav);
+    assertThat(result)
+        .containsExactly(
+            chunks.resolve("chunk-000.wav"),
+            chunks.resolve("chunk-001.wav"),
+            chunks.resolve("chunk-002.wav"));
+    assertThat(chunks.resolve("keep.txt")).exists();
+    assertThat(dir.resolve("audio.wav")).doesNotExist();
+    assertThat(runner.calls).hasSize(1);
     assertThat(runner.calls.get(0))
         .containsExactly(
             "ffmpeg",
@@ -82,130 +94,58 @@ class FfmpegRunnerTest {
             "1",
             "-c:a",
             "pcm_s16le",
-            wav.toString());
+            "-f",
+            "segment",
+            "-segment_time",
+            "600",
+            "-reset_timestamps",
+            "1",
+            chunks + "/chunk-%03d.wav");
     assertThat(runner.timeouts.get(0)).isEqualTo(Duration.ofMinutes(20));
   }
 
   @Test
-  void toWavDeletesStaleWavAndRequiresNewOutput() {
-    write(dir.resolve("audio.wav"), "old");
+  void toChunksTimeoutPropagates() {
+    FakeProcessRunner runner =
+        new FakeProcessRunner((args, timeout) -> {
+          throw JobFailure.of(Kind.TIMEOUT);
+        });
+    assertKind(
+        () -> new FfmpegRunner(runner, JOBS).toChunks(dir.resolve("s.m4a"), dir), Kind.TIMEOUT);
+  }
+
+  @Test
+  void toChunksWithNoChunkIsFailed() {
+    write(dir.resolve("chunks/chunk-000.wav"), "stale");
     FakeProcessRunner runner = FakeProcessRunner.returning(ok());
 
     assertKind(
-        () -> new FfmpegRunner(runner, JOBS).toWav(dir.resolve("source.m4a"), dir), Kind.FAILED);
+        () -> new FfmpegRunner(runner, JOBS).toChunks(dir.resolve("s.m4a"), dir), Kind.FAILED);
 
-    assertThat(dir.resolve("audio.wav")).doesNotExist();
+    assertThat(dir.resolve("chunks/chunk-000.wav")).doesNotExist();
   }
 
   @Test
-  void toWavRejectsEmptyOutput() {
-    FakeProcessRunner runner =
-        new FakeProcessRunner((args, timeout) -> {
-          write(dir.resolve("audio.wav"), "");
-          return ok();
-        });
-    assertKind(() -> new FfmpegRunner(runner, JOBS).toWav(dir.resolve("s.m4a"), dir), Kind.FAILED);
+  void toChunksWithUnusableChunksDirIsFailed() {
+    write(dir.resolve("chunks"), "a file, not a directory");
+    FakeProcessRunner runner = FakeProcessRunner.returning(ok());
+
+    assertKind(
+        () -> new FfmpegRunner(runner, JOBS).toChunks(dir.resolve("s.m4a"), dir), Kind.FAILED);
+
+    assertThat(runner.calls).isEmpty();
   }
 
   @Test
-  void toWavNonZeroExitIsFailed() {
+  void toChunksNonZeroExitIsFailedAndMasksStderr() {
     FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", "boom /x"));
-    assertThatThrownBy(() -> new FfmpegRunner(runner, JOBS).toWav(dir.resolve("s.m4a"), dir))
+    assertThatThrownBy(() -> new FfmpegRunner(runner, JOBS).toChunks(dir.resolve("s.m4a"), dir))
         .isInstanceOfSatisfying(
             JobFailure.class,
             f -> {
               assertThat(f.kind()).isEqualTo(Kind.FAILED);
               assertThat(f.getMessage()).doesNotContain("boom");
             });
-  }
-
-  @Test
-  void toWavTimeoutPropagates() {
-    FakeProcessRunner runner =
-        new FakeProcessRunner((args, timeout) -> {
-          throw JobFailure.of(Kind.TIMEOUT);
-        });
-    assertKind(() -> new FfmpegRunner(runner, JOBS).toWav(dir.resolve("s.m4a"), dir), Kind.TIMEOUT);
-  }
-
-  @Test
-  void splitTimeoutPropagatesUnchanged() {
-    write(dir.resolve("audio.wav"), "RIFF");
-    FakeProcessRunner runner =
-        new FakeProcessRunner((args, timeout) -> {
-          throw JobFailure.of(Kind.TIMEOUT);
-        });
-
-    assertKind(
-        () -> new FfmpegRunner(runner, JOBS).split(dir.resolve("audio.wav"), dir), Kind.TIMEOUT);
-  }
-
-  @Test
-  void splitCommandAndOrderedResult() {
-    Path wav = dir.resolve("audio.wav");
-    write(wav, "RIFF");
-    Path chunks = dir.resolve("chunks");
-    write(chunks.resolve("chunk-009.wav"), "stale");
-    write(chunks.resolve("keep.txt"), "other");
-    FakeProcessRunner runner =
-        new FakeProcessRunner((args, timeout) -> {
-          assertThat(chunks.resolve("chunk-009.wav")).doesNotExist();
-          write(chunks.resolve("chunk-002.wav"), "c");
-          write(chunks.resolve("chunk-000.wav"), "a");
-          write(chunks.resolve("chunk-001.wav"), "b");
-          return ok();
-        });
-
-    List<Path> result = new FfmpegRunner(runner, JOBS).split(wav, dir);
-
-    assertThat(result)
-        .containsExactly(
-            chunks.resolve("chunk-000.wav"),
-            chunks.resolve("chunk-001.wav"),
-            chunks.resolve("chunk-002.wav"));
-    assertThat(chunks.resolve("keep.txt")).exists();
-    assertThat(runner.calls.get(0))
-        .containsExactly(
-            "ffmpeg",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            wav.toString(),
-            "-f",
-            "segment",
-            "-segment_time",
-            "600",
-            "-c",
-            "copy",
-            chunks + "/chunk-%03d.wav");
-    assertThat(runner.timeouts.get(0)).isEqualTo(Duration.ofMinutes(20));
-  }
-
-  @Test
-  void splitWithoutWavIsFailed() {
-    FakeProcessRunner runner = FakeProcessRunner.returning(ok());
-    assertKind(
-        () -> new FfmpegRunner(runner, JOBS).split(dir.resolve("audio.wav"), dir), Kind.FAILED);
-    assertThat(runner.calls).isEmpty();
-  }
-
-  @Test
-  void splitWithNoChunksIsFailed() {
-    write(dir.resolve("audio.wav"), "RIFF");
-    FakeProcessRunner runner = FakeProcessRunner.returning(ok());
-    assertKind(
-        () -> new FfmpegRunner(runner, JOBS).split(dir.resolve("audio.wav"), dir), Kind.FAILED);
-  }
-
-  @Test
-  void splitNonZeroExitIsFailed() {
-    write(dir.resolve("audio.wav"), "RIFF");
-    FakeProcessRunner runner = FakeProcessRunner.returning(new ProcessResult(1, "", "err"));
-    assertKind(
-        () -> new FfmpegRunner(runner, JOBS).split(dir.resolve("audio.wav"), dir), Kind.FAILED);
   }
 
   @Test
@@ -421,7 +361,8 @@ class FfmpegRunnerTest {
 
     try (LogCapture log = new LogCapture()) {
       assertKind(
-          () -> new FfmpegRunner(runner, JOBS).toWav(dir.resolve("source.m4a"), dir), Kind.FAILED);
+          () -> new FfmpegRunner(runner, JOBS).toChunks(dir.resolve("source.m4a"), dir),
+          Kind.FAILED);
 
       assertThat(log.messages()).containsExactly("ffmpeg exited with 1: comment: <url> boom");
     }

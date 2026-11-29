@@ -128,8 +128,7 @@ public class PipelineService {
     DownloadedMedia media = download(request, dir);
     VideoMetadata meta = media.metadata();
     Path source = media.source();
-    Path wav = ffmpeg.toWav(source, dir);
-    List<Path> chunks = ffmpeg.split(wav, dir);
+    List<Path> chunks = ffmpeg.toChunks(source, dir);
     Transcription transcribed = transcription.transcribe(dir, chunks, progress::transcribing);
     progress.summarizing();
     String bullets =
