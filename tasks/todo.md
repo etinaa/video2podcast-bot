@@ -484,7 +484,7 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: TD14
   - Files: `media/EgressProxy.java`, `src/test/java/com/video2podcast/media/EgressProxyTest.java`, `tasks/TD14/api.md` or `docs/decisions.md` D19 if the contract changes
 
-- [~] **TD22 [debt]: Retry downloads that YouTube refused as a bot check** (M)
+- [x] **TD22 [debt]: Retry downloads that YouTube refused as a bot check** (M)
   - Why: 2026-11-29, after TD17: a YouTube link failed with "Sign in to confirm you're not a bot" and the user got "This video is private or needs a sign-in."; the same link downloaded fine 3 minutes later.
   - Type: technical task (owner, 2026-11-29): Architect, Developer, both reviewers; no Analyst, no Tester, no Gherkin.
   - Acceptance:

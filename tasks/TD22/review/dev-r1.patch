@@ -1,0 +1,914 @@
+diff --git a/.env.example b/.env.example
+index d7dc109..862bcd3 100644
+--- a/.env.example
++++ b/.env.example
+@@ -40,6 +40,10 @@ ADMIN_USER_ID=
+ # DOWNLOAD_TIMEOUT=PT30M
+ # FFMPEG_TIMEOUT=PT30M
+ # JOB_SWEEP_INTERVAL=PT1M
++# YouTube's "confirm you're not a bot" refusal: waits before each quick retry of the download, in the same job
++# (comma-separated ISO-8601 durations; PT30S,PT1M,PT2M = 3 retries, 3.5 minutes at most; empty = no quick retries).
++# If every retry is refused, the link is parked like in an outage (see DEFERRED_* below).
++# BOT_CHECK_RETRY_PAUSES=PT30S,PT1M,PT2M
+ 
+ # Links parked while Whisper or Ollama is down (deferred-jobs.json next to ACCESS_FILE)
+ # Wait between two retry passes, also before the first one after a start (ISO-8601 duration)
+diff --git a/docs/host-setup.md b/docs/host-setup.md
+index 0f75c72..5c72bc0 100644
+--- a/docs/host-setup.md
++++ b/docs/host-setup.md
+@@ -136,6 +136,12 @@ When Whisper or Ollama is down, the bot keeps the link instead of failing it. Th
+ - `DEFERRED_RETRY_INTERVAL` (default `PT2H`): the wait between two retry passes, also before the first pass after a start.
+ - `DEFERRED_MAX_ATTEMPTS` (default `12`, at least 1): retries per link before the bot tells the user to send it again; 12 at two hours is about 24 hours.
+ 
++### Bot check by YouTube (TD22)
++
++Sometimes YouTube refuses a download with "Sign in to confirm you're not a bot", and the same link works a few minutes later. The bot treats this as its own failure (not "private"): the job waits and runs `yt-dlp` again in the same job, quietly (the status message keeps "Downloading…"). `BOT_CHECK_RETRY_PAUSES` (default `PT30S,PT1M,PT2M`) lists the waits before each retry: comma-separated ISO-8601 durations, here three retries and 3.5 minutes at most; an empty value turns the quick retries off; a negative duration stops the bot at start. The retries hold the single job worker, so other users' jobs wait behind them.
++
++If every retry is refused, the link is parked as in an outage: the status says "YouTube temporarily refused the download. I will try again later.", and the retries use `DEFERRED_RETRY_INTERVAL` and `DEFERRED_MAX_ATTEMPTS`. A deferred retry runs the quick retries again. When the attempts are used up the user gets "We could not process this link. Please send it again later.". If the link cannot be parked, the user gets "YouTube temporarily refused the download. Please try again later.". Any other failure during a retry ends the job with its own message.
++
+ The queue is the file `deferred-jobs.json` in the directory of `ACCESS_FILE` (the `data` volume). It survives `podman compose down` and is lost if the volume is removed. It contains user links, so do not share it.
+ 
+ ## Egress proxy and blocked addresses (TD14)
+diff --git a/src/main/java/com/video2podcast/bot/DeferredMessages.java b/src/main/java/com/video2podcast/bot/DeferredMessages.java
+index da02f63..8caad8c 100644
+--- a/src/main/java/com/video2podcast/bot/DeferredMessages.java
++++ b/src/main/java/com/video2podcast/bot/DeferredMessages.java
+@@ -5,6 +5,8 @@ final class DeferredMessages {
+ 
+   static final String PARKED =
+       "Service temporarily unavailable. We will send the result after it recovers.";
++  static final String PARKED_BOT_CHECK =
++      "YouTube temporarily refused the download. I will try again later.";
+   static final String GAVE_UP = "We could not process this link. Please send it again later.";
+ 
+   private DeferredMessages() {}
+diff --git a/src/main/java/com/video2podcast/bot/UrlMessageHandler.java b/src/main/java/com/video2podcast/bot/UrlMessageHandler.java
+index 3aa67f7..2c1473d 100644
+--- a/src/main/java/com/video2podcast/bot/UrlMessageHandler.java
++++ b/src/main/java/com/video2podcast/bot/UrlMessageHandler.java
+@@ -136,11 +136,16 @@ public class UrlMessageHandler {
+     try {
+       pipeline.run(request, new StatusReporter(gateway, request.chatId(), id));
+     } catch (JobFailure f) {
+-      if (f.isServiceOutage() && tryPark(request, id)) {
++      if (f.isDeferrable() && tryPark(request, id)) {
+         parked.set(true);
+         // On the worker, before the next task: a retry of this entry cannot run, and so cannot
+         // edit the status, until this edit is done.
+-        editStatus(request.chatId(), id, DeferredMessages.PARKED);
++        editStatus(
++            request.chatId(),
++            id,
++            f.kind() == JobFailure.Kind.BOT_CHECK
++                ? DeferredMessages.PARKED_BOT_CHECK
++                : DeferredMessages.PARKED);
+       } else {
+         failure.set(f);
+       }
+diff --git a/src/main/java/com/video2podcast/config/AppProperties.java b/src/main/java/com/video2podcast/config/AppProperties.java
+index 1f72f7d..776a594 100644
+--- a/src/main/java/com/video2podcast/config/AppProperties.java
++++ b/src/main/java/com/video2podcast/config/AppProperties.java
+@@ -2,6 +2,7 @@ package com.video2podcast.config;
+ 
+ import java.nio.file.Path;
+ import java.time.Duration;
++import java.util.List;
+ import org.springframework.boot.context.properties.ConfigurationProperties;
+ import org.springframework.util.unit.DataSize;
+ 
+@@ -34,7 +35,9 @@ public record AppProperties(
+ 
+   /**
+    * {@code maxDownloadSize} is the largest source yt-dlp may write (binary units); {@code
+-   * downloadTimeout} bounds the one yt-dlp run, extraction and download together.
++   * downloadTimeout} bounds the one yt-dlp run, extraction and download together; {@code
++   * botCheckRetryPauses} are the waits before each quick retry of a download that YouTube refused
++   * as a bot check (empty: no quick retries).
+    */
+   public record Jobs(
+       Path workDir,
+@@ -43,9 +46,16 @@ public record AppProperties(
+       Duration retention,
+       Duration downloadTimeout,
+       Duration ffmpegTimeout,
+-      Duration sweepInterval) {
++      Duration sweepInterval,
++      List<Duration> botCheckRetryPauses) {
+ 
+     public Jobs {
++      botCheckRetryPauses =
++          botCheckRetryPauses == null ? List.of() : List.copyOf(botCheckRetryPauses);
++      if (botCheckRetryPauses.stream().anyMatch(Duration::isNegative)) {
++        throw new IllegalArgumentException(
++            "BOT_CHECK_RETRY_PAUSES must not contain a negative duration");
++      }
+       if (maxDownloadSize == null || maxDownloadSize.toBytes() <= 0) {
+         throw new IllegalArgumentException("MAX_DOWNLOAD_SIZE must be a positive size");
+       }
+diff --git a/src/main/java/com/video2podcast/job/DeferredJobRunner.java b/src/main/java/com/video2podcast/job/DeferredJobRunner.java
+index 3c243ef..b777830 100644
+--- a/src/main/java/com/video2podcast/job/DeferredJobRunner.java
++++ b/src/main/java/com/video2podcast/job/DeferredJobRunner.java
+@@ -153,7 +153,7 @@ public class DeferredJobRunner {
+     if (Thread.currentThread().isInterrupted()) {
+       return;
+     }
+-    if (failure.isServiceOutage()) {
++    if (failure.isDeferrable()) {
+       onOutage(job, failure);
+       return;
+     }
+diff --git a/src/main/java/com/video2podcast/job/JobFailure.java b/src/main/java/com/video2podcast/job/JobFailure.java
+index 9241461..531522d 100644
+--- a/src/main/java/com/video2podcast/job/JobFailure.java
++++ b/src/main/java/com/video2podcast/job/JobFailure.java
+@@ -22,7 +22,8 @@ public class JobFailure extends RuntimeException {
+     SERVICE_UNREACHABLE,
+     SUMMARY_UNREACHABLE,
+     UNSUPPORTED_LANGUAGE,
+-    TOO_LARGE
++    TOO_LARGE,
++    BOT_CHECK
+   }
+ 
+   private final Kind kind;
+@@ -46,6 +47,11 @@ public class JobFailure extends RuntimeException {
+     return kind == Kind.SERVICE_UNREACHABLE || kind == Kind.SUMMARY_UNREACHABLE;
+   }
+ 
++  /** True when a later try may succeed: a service outage or a bot check by YouTube. */
++  public boolean isDeferrable() {
++    return isServiceOutage() || kind == Kind.BOT_CHECK;
++  }
++
+   /** A failure with the fixed message of {@code kind}; {@code TOO_LONG} uses {@link #tooLong}. */
+   public static JobFailure of(Kind kind) {
+     return new JobFailure(kind, messageOf(kind));
+@@ -121,6 +127,7 @@ public class JobFailure extends RuntimeException {
+       case SUMMARY_UNREACHABLE -> "The summary server is unreachable.";
+       case UNSUPPORTED_LANGUAGE -> "Only English and Russian videos are supported.";
+       case TOO_LARGE -> "The video file is too large.";
++      case BOT_CHECK -> "YouTube temporarily refused the download. Please try again later.";
+     };
+   }
+ 
+diff --git a/src/main/java/com/video2podcast/job/Pause.java b/src/main/java/com/video2podcast/job/Pause.java
+new file mode 100644
+index 0000000..e23c06a
+--- /dev/null
++++ b/src/main/java/com/video2podcast/job/Pause.java
+@@ -0,0 +1,10 @@
++package com.video2podcast.job;
++
++import java.time.Duration;
++
++/** A wait between two tries. A fake in tests spares them the real sleep. */
++@FunctionalInterface
++public interface Pause {
++
++  void sleep(Duration duration) throws InterruptedException;
++}
+diff --git a/src/main/java/com/video2podcast/job/PipelineService.java b/src/main/java/com/video2podcast/job/PipelineService.java
+index 3947b97..d446a14 100644
+--- a/src/main/java/com/video2podcast/job/PipelineService.java
++++ b/src/main/java/com/video2podcast/job/PipelineService.java
+@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.time.Clock;
++import java.time.Duration;
+ import java.time.Instant;
+ import java.util.List;
+ import java.util.Map;
+@@ -39,6 +40,7 @@ public class PipelineService {
+   private final Clock clock;
+   private final AppProperties.Jobs jobs;
+   private final HealthChecks health;
++  private final Pause pause;
+ 
+   public PipelineService(
+       YtDlpClient ytDlp,
+@@ -50,6 +52,35 @@ public class PipelineService {
+       Clock clock,
+       AppProperties.Jobs jobs,
+       HealthChecks health) {
++    this(
++        ytDlp,
++        ffmpeg,
++        transcription,
++        summary,
++        store,
++        publisher,
++        clock,
++        jobs,
++        health,
++        Thread::sleep);
++  }
++
++  /**
++   * The public constructor delegates here so that SpotBugs does not flag the stored collaborators
++   * as exposed representation (the same shape as {@code DeferredJobRunner}).
++   */
++  PipelineService(
++      YtDlpClient ytDlp,
++      FfmpegRunner ffmpeg,
++      TranscriptionClient transcription,
++      SummaryService summary,
++      JobStore store,
++      SummaryPublisher publisher,
++      Clock clock,
++      AppProperties.Jobs jobs,
++      HealthChecks health,
++      Pause pause) {
++    this.pause = pause;
+     this.ytDlp = ytDlp;
+     this.ffmpeg = ffmpeg;
+     this.transcription = transcription;
+@@ -66,7 +97,8 @@ public class PipelineService {
+    * every failure the job directory is deleted before the exception leaves.
+    *
+    * @throws JobFailure the failure of a stage unchanged, {@code SERVICE_UNREACHABLE} or {@code
+-   *     SUMMARY_UNREACHABLE} raised before the work starts, or {@code FAILED} for anything else
++   *     SUMMARY_UNREACHABLE} raised before the work starts, {@code BOT_CHECK} when every quick
++   *     retry of the download was refused, or {@code FAILED} for anything else
+    */
+   public void run(JobRequest request, JobProgress progress) {
+     try {
+@@ -93,7 +125,7 @@ public class PipelineService {
+       throw JobFailure.of(JobFailure.Kind.FAILED, e);
+     }
+     progress.downloading();
+-    DownloadedMedia media = ytDlp.download(request.url(), dir);
++    DownloadedMedia media = download(request, dir);
+     VideoMetadata meta = media.metadata();
+     Path source = media.source();
+     Path wav = ffmpeg.toWav(source, dir);
+@@ -129,6 +161,41 @@ public class PipelineService {
+     }
+   }
+ 
++  /**
++   * One yt-dlp run; after a bot check it waits the next configured pause and runs again, quietly
++   * (the status keeps "Downloading…"). Any other failure, and the last bot check, leave at once.
++   */
++  private DownloadedMedia download(JobRequest request, Path dir) {
++    List<Duration> pauses = jobs.botCheckRetryPauses();
++    for (int i = 0; ; i++) {
++      try {
++        return ytDlp.download(request.url(), dir);
++      } catch (JobFailure failure) {
++        if (failure.kind() != JobFailure.Kind.BOT_CHECK || i >= pauses.size()) {
++          throw failure;
++        }
++        if (LOG.isInfoEnabled()) {
++          LOG.info(
++              "Job {} download refused by a bot check, retry {}/{} in {}",
++              request.jobId(),
++              i + 1,
++              pauses.size(),
++              pauses.get(i));
++        }
++        pauseFor(pauses.get(i));
++      }
++    }
++  }
++
++  private void pauseFor(Duration duration) {
++    try {
++      pause.sleep(duration);
++    } catch (InterruptedException e) {
++      Thread.currentThread().interrupt();
++      throw JobFailure.of(JobFailure.Kind.FAILED, e);
++    }
++  }
++
+   private static String readTranscript(Path transcript) {
+     try {
+       return Files.readString(transcript, StandardCharsets.UTF_8);
+diff --git a/src/main/java/com/video2podcast/media/StderrClassifier.java b/src/main/java/com/video2podcast/media/StderrClassifier.java
+index c58188c..af666a8 100644
+--- a/src/main/java/com/video2podcast/media/StderrClassifier.java
++++ b/src/main/java/com/video2podcast/media/StderrClassifier.java
+@@ -7,12 +7,16 @@ import java.util.regex.Pattern;
+ 
+ /**
+  * The one table that turns yt-dlp's stderr into a failure kind. The markers are substrings, except
+- * {@code age}, which matches only as a whole word (so "age-restricted" and "confirm your age"
+- * match, but "webpage", "language" and "message" do not).
++ * {@code age} and {@code private}, which match only as whole words ("age-restricted" matches,
++ * "webpage" does not; "Private video" matches, a path such as {@code /private/var} does not). The
++ * bot check is tested first because its text also contains "sign in".
+  */
+ final class StderrClassifier {
+ 
+-  private static final List<String> PRIVATE_MARKERS = List.of("private", "sign in", "members-only");
++  private static final List<String> PRIVATE_MARKERS = List.of("sign in", "members-only");
++  private static final Pattern BOT_CHECK = Pattern.compile("confirm you.{1,3}re not a bot");
++  private static final Pattern PRIVATE_WORD =
++      Pattern.compile("(?<![\\w/\\\\])private(?![\\w/\\\\])");
+   private static final Pattern AGE_WORD = Pattern.compile("\\bage\\b");
+   private static final List<String> UNSUPPORTED_MARKERS = List.of("unsupported url");
+ 
+@@ -20,7 +24,12 @@ final class StderrClassifier {
+ 
+   static JobFailure.Kind classify(String stderr) {
+     String text = stderr == null ? "" : stderr.toLowerCase(Locale.ROOT);
+-    if (containsAny(text, PRIVATE_MARKERS) || AGE_WORD.matcher(text).find()) {
++    if (BOT_CHECK.matcher(text).find()) {
++      return JobFailure.Kind.BOT_CHECK;
++    }
++    if (containsAny(text, PRIVATE_MARKERS)
++        || PRIVATE_WORD.matcher(text).find()
++        || AGE_WORD.matcher(text).find()) {
+       return JobFailure.Kind.PRIVATE;
+     }
+     if (containsAny(text, UNSUPPORTED_MARKERS)) {
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index 6b83bac..a8e4bbd 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -29,6 +29,7 @@ app:
+     download-timeout: ${DOWNLOAD_TIMEOUT:PT30M}
+     ffmpeg-timeout: ${FFMPEG_TIMEOUT:PT30M}
+     sweep-interval: ${JOB_SWEEP_INTERVAL:PT1M}
++    bot-check-retry-pauses: ${BOT_CHECK_RETRY_PAUSES:PT30S,PT1M,PT2M}
+   deferred:
+     retry-interval: ${DEFERRED_RETRY_INTERVAL:PT2H}
+     max-attempts: ${DEFERRED_MAX_ATTEMPTS:12}
+diff --git a/src/test/java/com/video2podcast/bot/UrlMessageHandlerTest.java b/src/test/java/com/video2podcast/bot/UrlMessageHandlerTest.java
+index 151f5b4..d7a6ad2 100644
+--- a/src/test/java/com/video2podcast/bot/UrlMessageHandlerTest.java
++++ b/src/test/java/com/video2podcast/bot/UrlMessageHandlerTest.java
+@@ -541,6 +541,37 @@ class UrlMessageHandlerTest {
+     assertThat(request.getValue().chatId()).isEqualTo(555);
+   }
+ 
++  @Test
++  void aBotCheckParksTheJobWithItsOwnStatusText() throws Exception {
++    doThrow(JobFailure.of(JobFailure.Kind.BOT_CHECK)).when(pipeline).run(any(), any());
++
++    handler.handle(SENDER, URL);
++
++    await(() -> gateway.edits.size() == 1);
++    assertThat(gateway.calls)
++        .containsExactly(
++            "send Queued: position 1",
++            "edit YouTube temporarily refused the download. I will try again later.");
++    verify(deferred).park(any(), org.mockito.ArgumentMatchers.anyInt());
++  }
++
++  @Test
++  void aBotCheckThatCannotBeParkedIsReportedAsAFailure() throws Exception {
++    doThrow(JobFailure.of(JobFailure.Kind.BOT_CHECK)).when(pipeline).run(any(), any());
++    doThrow(new DeferredJobsException("disk", null))
++        .when(deferred)
++        .park(any(), org.mockito.ArgumentMatchers.anyInt());
++
++    handler.handle(SENDER, URL);
++
++    await(() -> gateway.edits.size() == 1);
++    assertThat(gateway.calls)
++        .containsExactly(
++            "send Queued: position 1",
++            "send YouTube temporarily refused the download. Please try again later.",
++            "edit Failed.");
++  }
++
+   @Test
+   void anOutageThatCannotBeParkedIsReportedAsAFailure() throws Exception {
+     doThrow(JobFailure.of(JobFailure.Kind.SERVICE_UNREACHABLE)).when(pipeline).run(any(), any());
+diff --git a/src/test/java/com/video2podcast/config/AppPropertiesTest.java b/src/test/java/com/video2podcast/config/AppPropertiesTest.java
+index fa70461..dc5d88a 100644
+--- a/src/test/java/com/video2podcast/config/AppPropertiesTest.java
++++ b/src/test/java/com/video2podcast/config/AppPropertiesTest.java
+@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
+ import com.video2podcast.access.AccessService;
+ import java.nio.file.Path;
+ import java.time.Duration;
++import java.util.List;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.beans.factory.annotation.Autowired;
+ import org.springframework.boot.test.context.SpringBootTest;
+@@ -78,9 +79,46 @@ class AppPropertiesTest {
+                   Duration.ofHours(1),
+                   Duration.ofMinutes(30),
+                   Duration.ofMinutes(30),
+-                  Duration.ofMinutes(1)))
++                  Duration.ofMinutes(1),
++                  List.of()))
+           .isInstanceOf(IllegalArgumentException.class)
+           .hasMessage("MAX_DOWNLOAD_SIZE must be a positive size");
+     }
+   }
++
++  @Test
++  void botCheckRetryPausesDefaultToThirtySecondsOneAndTwoMinutes() {
++    assertThat(props.jobs().botCheckRetryPauses())
++        .containsExactly(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(2));
++  }
++
++  @Test
++  void botCheckRetryPausesAreCopiedAndNullMeansNone() {
++    List<Duration> source = new java.util.ArrayList<>(List.of(Duration.ZERO));
++    AppProperties.Jobs jobs = jobsWith(source);
++    source.add(Duration.ofSeconds(1));
++
++    assertThat(jobs.botCheckRetryPauses()).containsExactly(Duration.ZERO);
++    assertThat(jobsWith(null).botCheckRetryPauses()).isEmpty();
++    assertThat(jobsWith(List.of()).botCheckRetryPauses()).isEmpty();
++  }
++
++  @Test
++  void aNegativeBotCheckRetryPauseIsRefused() {
++    assertThatThrownBy(() -> jobsWith(List.of(Duration.ofSeconds(1), Duration.ofSeconds(-1))))
++        .isInstanceOf(IllegalArgumentException.class)
++        .hasMessage("BOT_CHECK_RETRY_PAUSES must not contain a negative duration");
++  }
++
++  private static AppProperties.Jobs jobsWith(List<Duration> pauses) {
++    return new AppProperties.Jobs(
++        Path.of("w"),
++        Duration.ofHours(3),
++        DataSize.ofGigabytes(2),
++        Duration.ofHours(1),
++        Duration.ofMinutes(30),
++        Duration.ofMinutes(30),
++        Duration.ofMinutes(1),
++        pauses);
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/config/JobConfigTest.java b/src/test/java/com/video2podcast/config/JobConfigTest.java
+index 88378c4..7373ca6 100644
+--- a/src/test/java/com/video2podcast/config/JobConfigTest.java
++++ b/src/test/java/com/video2podcast/config/JobConfigTest.java
+@@ -48,7 +48,8 @@ class JobConfigTest {
+             Duration.ofHours(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(30),
+-            Duration.ofMinutes(1)),
++            Duration.ofMinutes(1),
++            List.of()),
+         new AppProperties.Health(Duration.ofSeconds(3)),
+         new AppProperties.Deferred(Duration.ofHours(2), 12));
+   }
+diff --git a/src/test/java/com/video2podcast/config/MediaConfigTest.java b/src/test/java/com/video2podcast/config/MediaConfigTest.java
+index 0d170ee..3806cd8 100644
+--- a/src/test/java/com/video2podcast/config/MediaConfigTest.java
++++ b/src/test/java/com/video2podcast/config/MediaConfigTest.java
+@@ -11,6 +11,7 @@ import com.video2podcast.media.UrlValidator;
+ import com.video2podcast.media.YtDlpClient;
+ import java.nio.file.Path;
+ import java.time.Duration;
++import java.util.List;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+ import org.springframework.util.unit.DataSize;
+@@ -30,7 +31,8 @@ class MediaConfigTest {
+             Duration.ofHours(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(30),
+-            Duration.ofMinutes(1)),
++            Duration.ofMinutes(1),
++            List.of()),
+         new AppProperties.Health(Duration.ofSeconds(3)),
+         new AppProperties.Deferred(Duration.ofHours(2), 12));
+   }
+diff --git a/src/test/java/com/video2podcast/config/PipelineConfigTest.java b/src/test/java/com/video2podcast/config/PipelineConfigTest.java
+index 1bdac67..be29ed0 100644
+--- a/src/test/java/com/video2podcast/config/PipelineConfigTest.java
++++ b/src/test/java/com/video2podcast/config/PipelineConfigTest.java
+@@ -27,6 +27,7 @@ import com.video2podcast.transcript.TranscriptionClient;
+ import java.nio.file.Path;
+ import java.time.Clock;
+ import java.time.Duration;
++import java.util.List;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+ import org.springframework.util.unit.DataSize;
+@@ -46,7 +47,8 @@ class PipelineConfigTest {
+             Duration.ofHours(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(30),
+-            Duration.ofMinutes(1)),
++            Duration.ofMinutes(1),
++            List.of()),
+         new AppProperties.Health(Duration.ofSeconds(3)),
+         new AppProperties.Deferred(Duration.ofHours(2), 12));
+   }
+diff --git a/src/test/java/com/video2podcast/config/TelegramConfigTest.java b/src/test/java/com/video2podcast/config/TelegramConfigTest.java
+index 1fa127c..d77c777 100644
+--- a/src/test/java/com/video2podcast/config/TelegramConfigTest.java
++++ b/src/test/java/com/video2podcast/config/TelegramConfigTest.java
+@@ -14,6 +14,7 @@ import com.video2podcast.job.RetentionSweeper;
+ import com.video2podcast.support.LoopbackWireMock;
+ import java.nio.file.Path;
+ import java.time.Duration;
++import java.util.List;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.boot.ApplicationRunner;
+ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+@@ -34,7 +35,8 @@ class TelegramConfigTest {
+             Duration.ofHours(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(30),
+-            Duration.ofMinutes(1)),
++            Duration.ofMinutes(1),
++            List.of()),
+         new AppProperties.Health(Duration.ofSeconds(3)),
+         new AppProperties.Deferred(Duration.ofHours(2), 12));
+   }
+diff --git a/src/test/java/com/video2podcast/job/DeferredJobRunnerTest.java b/src/test/java/com/video2podcast/job/DeferredJobRunnerTest.java
+index 7dfcddc..980515f 100644
+--- a/src/test/java/com/video2podcast/job/DeferredJobRunnerTest.java
++++ b/src/test/java/com/video2podcast/job/DeferredJobRunnerTest.java
+@@ -136,6 +136,21 @@ class DeferredJobRunnerTest {
+     assertThat(events).isEmpty();
+   }
+ 
++  @Test
++  void aBotCheckCountsAnAttemptAndGivesUpWithTheSameMessageAsAnOutage() {
++    setUp(2);
++    park("a", "https://v/1");
++    doThrow(JobFailure.of(JobFailure.Kind.BOT_CHECK)).when(pipeline).run(any(), any());
++
++    runner.retry("a");
++    assertThat(jobs.find("a").orElseThrow().attempts()).isEqualTo(1);
++    assertThat(events).isEmpty();
++    runner.retry("a");
++
++    assertThat(jobs.entries()).isEmpty();
++    assertThat(events).containsExactly("gaveUp 555 42");
++  }
++
+   @Test
+   void theLastAllowedAttemptGivesUpOnce() {
+     setUp(2);
+diff --git a/src/test/java/com/video2podcast/job/JobFailureTest.java b/src/test/java/com/video2podcast/job/JobFailureTest.java
+index 9982f65..3f24303 100644
+--- a/src/test/java/com/video2podcast/job/JobFailureTest.java
++++ b/src/test/java/com/video2podcast/job/JobFailureTest.java
+@@ -148,4 +148,26 @@ class JobFailureTest {
+     }
+     assertThat(JobFailure.of(JobFailure.Kind.TOO_LARGE)).hasMessage("The video file is too large.");
+   }
++
++  @Test
++  void aBotCheckIsDeferrableButNotAServiceOutage() {
++    JobFailure failure = JobFailure.of(JobFailure.Kind.BOT_CHECK);
++
++    assertThat(failure)
++        .hasMessage("YouTube temporarily refused the download. Please try again later.");
++    assertThat(failure.isDeferrable()).isTrue();
++    assertThat(failure.isServiceOutage()).isFalse();
++  }
++
++  @Test
++  void onlyOutagesAndBotChecksAreDeferrable() {
++    for (JobFailure.Kind kind : JobFailure.Kind.values()) {
++      boolean expected =
++          kind == JobFailure.Kind.SERVICE_UNREACHABLE
++              || kind == JobFailure.Kind.SUMMARY_UNREACHABLE
++              || kind == JobFailure.Kind.BOT_CHECK;
++      assertThat(JobFailure.of(kind).isDeferrable()).as(kind.name()).isEqualTo(expected);
++    }
++    assertThat(JobFailure.unreachable(true, true).isDeferrable()).isTrue();
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/job/PipelineServiceTest.java b/src/test/java/com/video2podcast/job/PipelineServiceTest.java
+index 5e865ea..67919eb 100644
+--- a/src/test/java/com/video2podcast/job/PipelineServiceTest.java
++++ b/src/test/java/com/video2podcast/job/PipelineServiceTest.java
+@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
+ import static org.mockito.ArgumentMatchers.any;
+ import static org.mockito.ArgumentMatchers.eq;
+ import static org.mockito.Mockito.doAnswer;
++import static org.mockito.Mockito.doThrow;
+ import static org.mockito.Mockito.mock;
+ import static org.mockito.Mockito.never;
+ import static org.mockito.Mockito.verify;
+@@ -32,6 +33,7 @@ import java.util.function.UnaryOperator;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.io.TempDir;
++import org.mockito.stubbing.Answer;
+ import org.springframework.util.unit.DataSize;
+ 
+ class PipelineServiceTest {
+@@ -48,7 +50,8 @@ class PipelineServiceTest {
+           RETENTION,
+           Duration.ofMinutes(30),
+           Duration.ofMinutes(20),
+-          Duration.ofMinutes(1));
++          Duration.ofMinutes(1),
++          List.of());
+   private static final JobRequest REQUEST = new JobRequest(JOB_ID, 7, 555, URL, CREATED);
+ 
+   @TempDir Path work;
+@@ -64,6 +67,8 @@ class PipelineServiceTest {
+   private JobStore store;
+   private PipelineService pipeline;
+   private Path dir;
++  private Answer<DownloadedMedia> okDownload;
++  private final List<Duration> slept = new ArrayList<>();
+ 
+   /** Records the stage reports and the order of the calls. */
+   private final JobProgress progress =
+@@ -120,12 +125,13 @@ class PipelineServiceTest {
+     Path wav = dir.resolve("audio.wav");
+     List<Path> chunks =
+         List.of(dir.resolve("chunks/chunk-000.wav"), dir.resolve("chunks/chunk-001.wav"));
+-    when(ytDlp.download(URL, dir))
+-        .thenAnswer(call -> {
++    okDownload =
++        call -> {
+           events.add("download");
+           Files.writeString(source, "audio");
+           return new DownloadedMedia(new VideoMetadata("A talk", Duration.ofSeconds(300)), source);
+-        });
++        };
++    when(ytDlp.download(URL, dir)).thenAnswer(okDownload);
+     when(ffmpeg.toWav(source, dir)).thenReturn(wav);
+     when(ffmpeg.split(wav, dir)).thenReturn(chunks);
+     when(transcription.transcribe(eq(dir), eq(chunks), any()))
+@@ -422,4 +428,160 @@ class PipelineServiceTest {
+     assertThat(events).first().isEqualTo("health");
+     assertThat(events.get(1)).isEqualTo("downloading");
+   }
++
++  private static AppProperties.Jobs jobsWith(List<Duration> pauses) {
++    return new AppProperties.Jobs(
++        Path.of("w"),
++        Duration.ofHours(3),
++        DataSize.ofGigabytes(2),
++        RETENTION,
++        Duration.ofMinutes(30),
++        Duration.ofMinutes(20),
++        Duration.ofMinutes(1),
++        pauses);
++  }
++
++  private void withPauses(List<Duration> pauses) {
++    pipeline =
++        new PipelineService(
++            ytDlp,
++            ffmpeg,
++            transcription,
++            summary,
++            store,
++            publisher,
++            clock,
++            jobsWith(pauses),
++            health,
++            slept::add);
++  }
++
++  private static JobFailure botCheck() {
++    return JobFailure.of(JobFailure.Kind.BOT_CHECK);
++  }
++
++  @Test
++  void aBotCheckIsRetriedAfterTheConfiguredPausesAndTheJobCompletes() {
++    withPauses(List.of(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(2)));
++    doThrow(botCheck(), botCheck()).doAnswer(okDownload).when(ytDlp).download(URL, dir);
++
++    pipeline.run(REQUEST, progress);
++
++    assertThat(slept).containsExactly(Duration.ofSeconds(30), Duration.ofMinutes(1));
++    verify(ytDlp, org.mockito.Mockito.times(3)).download(URL, dir);
++    assertThat(events)
++        .containsExactly(
++            "downloading",
++            "download",
++            "transcribing 1/2",
++            "transcribing 2/2",
++            "summarizing",
++            "publish");
++    assertThat(store.load(JOB_ID)).isPresent();
++  }
++
++  @Test
++  void aBotCheckThatSurvivesEveryRetryLeavesAndRemovesTheDirectory() {
++    withPauses(List.of(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(2)));
++    JobFailure last = botCheck();
++    doThrow(botCheck(), botCheck(), botCheck(), last).when(ytDlp).download(URL, dir);
++
++    assertThatThrownBy(() -> pipeline.run(REQUEST, progress)).isSameAs(last);
++
++    assertThat(slept)
++        .containsExactly(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(2));
++    verify(ytDlp, org.mockito.Mockito.times(4)).download(URL, dir);
++    assertThat(events).containsExactly("downloading");
++    assertThat(dir).doesNotExist();
++    verify(ffmpeg, never()).toWav(any(), any());
++  }
++
++  @Test
++  void withoutPausesTheFirstBotCheckLeavesAtOnce() {
++    withPauses(List.of());
++    doThrow(botCheck()).when(ytDlp).download(URL, dir);
++
++    assertThatThrownBy(() -> pipeline.run(REQUEST, progress))
++        .isInstanceOfSatisfying(
++            JobFailure.class, f -> assertThat(f.kind()).isEqualTo(JobFailure.Kind.BOT_CHECK));
++
++    assertThat(slept).isEmpty();
++    verify(ytDlp, org.mockito.Mockito.times(1)).download(URL, dir);
++  }
++
++  @Test
++  void anotherFailureDuringARetryEndsTheJobWithItsOwnMessage() {
++    withPauses(List.of(Duration.ofSeconds(30), Duration.ofMinutes(1)));
++    doThrow(botCheck(), JobFailure.of(JobFailure.Kind.PRIVATE)).when(ytDlp).download(URL, dir);
++
++    assertThatThrownBy(() -> pipeline.run(REQUEST, progress))
++        .isInstanceOfSatisfying(
++            JobFailure.class, f -> assertThat(f.kind()).isEqualTo(JobFailure.Kind.PRIVATE));
++
++    assertThat(slept).containsExactly(Duration.ofSeconds(30));
++    verify(ytDlp, org.mockito.Mockito.times(2)).download(URL, dir);
++    assertThat(dir).doesNotExist();
++  }
++
++  @Test
++  void aFailureThatIsNotABotCheckIsNotRetried() {
++    withPauses(List.of(Duration.ofSeconds(30)));
++    doThrow(JobFailure.of(JobFailure.Kind.FAILED)).when(ytDlp).download(URL, dir);
++
++    assertThatThrownBy(() -> pipeline.run(REQUEST, progress)).isInstanceOf(JobFailure.class);
++
++    assertThat(slept).isEmpty();
++    verify(ytDlp, org.mockito.Mockito.times(1)).download(URL, dir);
++  }
++
++  @Test
++  void anInterruptDuringAPauseFailsTheJobKeepsTheFlagAndRemovesTheDirectory() {
++    pipeline =
++        new PipelineService(
++            ytDlp,
++            ffmpeg,
++            transcription,
++            summary,
++            store,
++            publisher,
++            clock,
++            jobsWith(List.of(Duration.ofSeconds(30))),
++            health,
++            duration -> {
++              throw new InterruptedException("stop");
++            });
++    doThrow(botCheck()).when(ytDlp).download(URL, dir);
++
++    try {
++      assertThatThrownBy(() -> pipeline.run(REQUEST, progress))
++          .isInstanceOfSatisfying(
++              JobFailure.class, f -> assertThat(f.kind()).isEqualTo(JobFailure.Kind.FAILED));
++      assertThat(Thread.currentThread().isInterrupted()).isTrue();
++    } finally {
++      Thread.interrupted();
++    }
++    verify(ytDlp, org.mockito.Mockito.times(1)).download(URL, dir);
++    assertThat(dir).doesNotExist();
++  }
++
++  @Test
++  void thePublicConstructorWaitsForReal() {
++    PipelineService real =
++        new PipelineService(
++            ytDlp,
++            ffmpeg,
++            transcription,
++            summary,
++            store,
++            publisher,
++            clock,
++            jobsWith(List.of(Duration.ZERO)),
++            health);
++    doThrow(botCheck()).doAnswer(okDownload).when(ytDlp).download(URL, dir);
++
++    real.run(REQUEST, progress);
++
++    verify(ytDlp, org.mockito.Mockito.times(2)).download(URL, dir);
++    assertThat(publisher.sent).isEqualTo(1);
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/media/AudioPreparerTest.java b/src/test/java/com/video2podcast/media/AudioPreparerTest.java
+index 9568b15..9fcf873 100644
+--- a/src/test/java/com/video2podcast/media/AudioPreparerTest.java
++++ b/src/test/java/com/video2podcast/media/AudioPreparerTest.java
+@@ -32,7 +32,8 @@ class AudioPreparerTest {
+           Duration.ofHours(1),
+           Duration.ofMinutes(30),
+           Duration.ofMinutes(20),
+-          Duration.ofMinutes(1));
++          Duration.ofMinutes(1),
++          List.of());
+ 
+   @TempDir Path dir;
+ 
+diff --git a/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java b/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java
+index c459516..c716d00 100644
+--- a/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java
++++ b/src/test/java/com/video2podcast/media/FfmpegRunnerTest.java
+@@ -29,7 +29,8 @@ class FfmpegRunnerTest {
+           Duration.ofHours(1),
+           Duration.ofMinutes(30),
+           Duration.ofMinutes(20),
+-          Duration.ofMinutes(1));
++          Duration.ofMinutes(1),
++          List.of());
+ 
+   @TempDir Path dir;
+ 
+diff --git a/src/test/java/com/video2podcast/media/StderrClassifierTest.java b/src/test/java/com/video2podcast/media/StderrClassifierTest.java
+index bd6c3d8..24dc6f5 100644
+--- a/src/test/java/com/video2podcast/media/StderrClassifierTest.java
++++ b/src/test/java/com/video2podcast/media/StderrClassifierTest.java
+@@ -48,4 +48,32 @@ class StderrClassifierTest {
+     assertThat(StderrClassifier.classify("")).isEqualTo(Kind.FAILED);
+     assertThat(StderrClassifier.classify(null)).isEqualTo(Kind.FAILED);
+   }
++
++  @Test
++  void botCheckIsItsOwnKindEvenThoughItSaysSignIn() {
++    assertThat(
++            StderrClassifier.classify(
++                "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies"))
++        .isEqualTo(Kind.BOT_CHECK);
++    assertThat(StderrClassifier.classify("Sign in to confirm you\u2019re not a bot"))
++        .isEqualTo(Kind.BOT_CHECK);
++    assertThat(StderrClassifier.classify("CONFIRM YOU'RE NOT A BOT")).isEqualTo(Kind.BOT_CHECK);
++    assertThat(StderrClassifier.classify("confirm youre not a bot")).isEqualTo(Kind.FAILED);
++  }
++
++  @Test
++  void privateMatchesOnlyAsAWordThatIsNotPartOfAPath() {
++    assertThat(StderrClassifier.classify("ERROR: this video is private.")).isEqualTo(Kind.PRIVATE);
++    assertThat(StderrClassifier.classify("Video (private)")).isEqualTo(Kind.PRIVATE);
++    assertThat(StderrClassifier.classify("private")).isEqualTo(Kind.PRIVATE);
++    assertThat(StderrClassifier.classify("Private video. Sign in if you've been granted access"))
++        .isEqualTo(Kind.PRIVATE);
++    assertThat(StderrClassifier.classify("ERROR: cannot write /private/tmp/x"))
++        .isEqualTo(Kind.FAILED);
++    assertThat(StderrClassifier.classify("C:\\private\\x")).isEqualTo(Kind.FAILED);
++    assertThat(StderrClassifier.classify("/var/private")).isEqualTo(Kind.FAILED);
++    assertThat(StderrClassifier.classify("privately held")).isEqualTo(Kind.FAILED);
++    assertThat(StderrClassifier.classify("deprivate")).isEqualTo(Kind.FAILED);
++    assertThat(StderrClassifier.classify("is private/")).isEqualTo(Kind.FAILED);
++  }
+ }
+diff --git a/src/test/java/com/video2podcast/media/YtDlpClientTest.java b/src/test/java/com/video2podcast/media/YtDlpClientTest.java
+index 08187b2..b9098b0 100644
+--- a/src/test/java/com/video2podcast/media/YtDlpClientTest.java
++++ b/src/test/java/com/video2podcast/media/YtDlpClientTest.java
+@@ -38,7 +38,8 @@ class YtDlpClientTest {
+           Duration.ofHours(1),
+           Duration.ofMinutes(30),
+           Duration.ofMinutes(20),
+-          Duration.ofMinutes(1));
++          Duration.ofMinutes(1),
++          List.of());
+ 
+   @TempDir Path dir;
+ 
+@@ -221,7 +222,8 @@ class YtDlpClientTest {
+             Duration.ofHours(1),
+             Duration.ofSeconds(11),
+             Duration.ofSeconds(13),
+-            Duration.ofMinutes(1));
++            Duration.ofMinutes(1),
++            List.of());
+     FakeProcessRunner at = writing(meta("{\"title\":\"T\",\"duration\":7200}"));
+ 
+     DownloadedMedia media = clientWith(at, jobs).download(URL, dir);
+@@ -542,7 +544,8 @@ class YtDlpClientTest {
+             Duration.ofHours(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(20),
+-            Duration.ofMinutes(1));
++            Duration.ofMinutes(1),
++            List.of());
+     for (int size : new int[] {9, 10}) {
+       FakeProcessRunner ok = bytesRunner(size);
+       assertThat(clientWith(ok, jobs).download(URL, dir).source()).exists();
+@@ -580,7 +583,8 @@ class YtDlpClientTest {
+             Duration.ofHours(1),
+             Duration.ofMinutes(30),
+             Duration.ofMinutes(20),
+-            Duration.ofMinutes(1));
++            Duration.ofMinutes(1),
++            List.of());
+     List<JobFailure> seen = new java.util.ArrayList<>();
+     FakeProcessRunner runner =
+         new FakeProcessRunner(
+@@ -799,7 +803,8 @@ class YtDlpClientTest {
+   void aMarkerInsideALinkStillClassifiesButIsNotLogged() {
+     FakeProcessRunner runner =
+         FakeProcessRunner.returning(
+-            new ProcessResult(1, "", "ERROR: Unable to open https://x.example/private-videos"));
++            new ProcessResult(
++                1, "", "ERROR: Unable to open https://x.example/members-only-videos"));
+ 
+     assertKind(() -> client(runner).download(SECRET_URL, dir), Kind.PRIVATE);
+ 
