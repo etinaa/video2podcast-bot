@@ -71,8 +71,25 @@ B1 is not even fragile: say so. Then fix the rest of B (B3-B5) on the same terms
   for the same sharing and filter them the same way where the logger is shared with a background thread.
 - **F4** `HealthChecksTest` upper bounds `<3500 ms` and `<5 s` become 15 s (the probe holds for ever,
   so any bound below the 30 s test timeout detects a hang).
-- **F5** `DefaultProcessRunnerTest`: `<12 s`, `<10 s`, `<9 s` become `CLEANUP_BUDGET` (5 s) plus 15 s;
-  keep the `>3 s` lower bound.
+- **F5** `DefaultProcessRunnerTest` (revised after the final series, Q-orchestrator-5). The product's own worst
+  case is about 6 s (1 s timeout + the 5 s `CLEANUP_BUDGET`, a single deadline for kill, wait and joins), so R2's
+  10x gives **60 s**, not the 20 s of the first draft (it failed once, 21.95 s, in a loaded run with sleep and
+  thermal throttling around it; the cause is not proven). Three tests change: `timeoutKillsTheWholeTree`,
+  `lingeringPipeHolderReturnsWithinTheCleanupBudget` and the watchdog test `aWatchdogFailureKillsTheProcessAndIsThrown`
+  (the one with `sleep 30` and the `< 20 s` bound, line about 291): the peer sleeps **120 s**, the upper bound is
+  **60 s** (below the peer's end by 2x, above the worst case by 10x). The lower bound (`> 3 s` in the lingering
+  test) and the tree-death assertion (50 x 100 ms poll) stay. A leaked peer must not outlive the test: each of the
+  three kills its child in a `finally` (`killOrphan(pidFile)`; for the watchdog test use `sh("sleep 120 & echo $! > pid; wait")` so a pid file exists), and
+  `interruptKillsTheWholeTreeAndKeepsTheFlag` (peer `sleep 60`, run timeout 60 s) gets the same `finally`. A runner bug that
+  waited for the child would take 120 s and fail the 60 s bound; no wall-clock bound is immune to a stall of 60 s.
+  PIT: a mutant that makes the runner wait for the child hangs for the peer's 120 s only in theory: PIT's default
+  test timeout (about 1.25x the normal time plus 4 s, `pom.xml` sets none) ends it as TIMED_OUT, which counts as
+  killed, so a longer peer does not slow the mutation run beyond that timeout; the orphan `sleep 120` of such a
+  mutant ends by itself after at most 120 s. Not raised: `aSlowProcessIsWatchedAboutEveryQuarterSecondAndStillTimesOut`
+  (`calls.get()` between 2 and 5 in a 1 s run) is a count in a time window, not a plain lower bound: a stall of
+  half a second inside the 1 s gives fewer polls and fails it (R2's "a lower bound is safe" does not hold for a
+  count). Developer: make it stall-tolerant, either timeout 4 s with `isBetween(8, 20)` or a lower bound of 1 if PIT
+  still kills the interval mutants with it; check with a mutation run.
 - **F6** `TranscriptionAssembledTest.theRetryAndTheNextChunkEachGetAFreshAnswerBudget`: timeout 3 s, the two
   answers 300 ms (10x), the first attempt held open (R1, 60 s delay or raw socket); lower bound
   `timeout + 600 ms`. The meaning (a fresh wait per attempt) stays. `twoDelayedAnswers...` (300 ms vs
@@ -136,14 +153,15 @@ Tester reports the largest observed lateness in `comms/` so the number is justif
 
 | Test | Raised bound | Peer's own end | Verdict |
 |---|---|---|---|
-| F1 stall test | 15 s | stub sleep 2.5 s then close | **change the stub**: hold until client close, cap 60 s |
+| F1 stall test | 15 s | stub sleep 2.5 s then close; product worst case 0.5 s, 10x = 5 s | **change the stub**: hold until client close, cap 60 s |
 | F2 slow answer | 15 s | WireMock delay 3 s | **change**: held open / 60 s delay |
-| F4 `HealthChecksTest` | 15 s | probe waits on a latch released only in `finally` | ok |
-| F5 `timeoutKillsTheWholeTree` | budget 5 s + 15 s = 20 s | child `sleep 60` | ok |
-| F5 `lingeringPipeHolder...` | 20 s upper, 3 s lower | orphan `sleep 60`; the shell itself exits at once | ok |
-| F5 watchdog test (line about 291) | 20 s | `sleep 30` | ok (below 30 s); the Developer re-checks the number when editing |
+| F4 `HealthChecksTest` | 15 s | probe waits on a latch released only in `finally`; product worst case timeout 0.2 s + `GRACE` 1 s = 1.2 s, 10x = 12 s | ok |
+| F5 `timeoutKillsTheWholeTree` | 60 s | child `sleep 120`; product worst case about 6 s (10x = 60 s); leaked child killed in `finally` | **change from 20 s / `sleep 60`** |
+| F5 `lingeringPipeHolder...` | 60 s upper, 3 s lower | orphan `sleep 120`; the shell exits at once; worst case 5 s budget | **change** |
+| F5 watchdog test (line about 291) | 60 s | `sleep 120` (with a pid file for the `finally` kill); worst case about 6 s | **change** |
+| F5 `aSlowProcessIsWatched...` | count 2..5 in 1 s | none: it is a count in a time window | **exposure**, make stall-tolerant (see F5) |
 | F6/F7 Transcription, Whisper, OllamaProbe | lower bounds, no upper | late attempt 60 s / held open | ok |
-| F7 `EgressProxyTest` half-close | `assertTimeoutPreemptively` 5 s stays | upstream sleeps 10 s | ok, do not raise |
+| F7 `EgressProxyTest` half-close | `assertTimeoutPreemptively` 5 s stays | upstream sleeps 10 s; product worst case idle 0.3 s, 10x = 3 s, bound 5 s | ok, do not raise (the peer ends at 10 s) |
 
 ## D. Final runs (unchanged from the brief)
 

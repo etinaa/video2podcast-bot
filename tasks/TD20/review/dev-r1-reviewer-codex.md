@@ -1,0 +1,18 @@
+VERDICT: APPROVED
+
+## Findings
+- [Suggestion] src/test/java/com/video2podcast/job/JobQueueTest.java:482 - The new graceful-close test releases the first task and immediately calls close() on the fixture queue, whose shutdown wait is only 200 ms. A worker descheduled for that interval is legitimately cancelled by close(), making the subsequent isCompleted() assertion fail. Await first.get(10, TimeUnit.SECONDS) before close(), or use a queue with a generous shutdown wait for this test, so the graceful-path assertion does not introduce another short scheduling window. This is a nonblocking hardening suggestion; the supplied 20 loaded class runs passed.
+
+## Requirements
+- R1 (diagnose the PIT baseline failure): met for dev review - the loaded baseline hunt names the Ollama stall in four failed runs, alone in three, and the queue shutdown race in one. Both causes are addressed. Attribution to the historical unnamed TD13 failure remains probable, not proven.
+- R2 (Ollama deadline classification, api.md T1-T5): met - the call thread records failure time; connection causes retain precedence; exact-deadline and early-failure tests use a thread-safe fake clock. The real partial-body peer stays open up to 60 seconds, is released in finally, and the return bound is 15 seconds. Developer evidence records 50 consecutive stall passes under 16 busy processes.
+- R3 (immediate rejected-ack withdrawal, api.md W1-W10): met - one monitor protects claim/withdraw/count bookkeeping; queued withdrawal cancels and skips; running withdrawal releases the count without cancellation or interruption and stays tracked for close. Shutdown cancels before interrupting. The handler withdraws before failing statusId, without attaching finish. Unit tests cover lifecycle, reentrant callbacks, held-worker position 2 and idle position 1. The red-side check catches the position and shutdown regressions.
+- R4 (dev timing/logger fixes, audit.md F2-F8): met - late peers outlast raised hang bounds, successful delayed answers have the specified margins, lower bounds remain, and the exact logger assertion filters by the originating throwable/job. The foreign-error regression fails with the old logger assertion. Functional-test adaptations and loaded scenario acceptance belong to the test zone.
+- R5 (no deleted/skipped/automatically rerun tests or lowered gates): met in this patch - all existing tests remain, no disabling/rerun configuration is added, and pom.xml/quality gates are unchanged.
+
+## Review and verification scope
+Reviewed the submitted dev-r1.patch and all 12 touched files in full; their content hashes matched the patch's recorded result blobs. Checked relevant callers, queue dependents, SummaryConfig, task contracts, relevant feature scenarios, and developer/baseline evidence. No blocking correctness, readability, architecture, security or performance finding.
+
+No Maven was run and no production/test files were changed. Verification relies on the supplied successful main/test Spotless check and verify -Dno-it -Pmutation result (1250 unit tests, JaCoCo, PMD, SpotBugs and PIT gates), plus developer.md's loaded runs and red-side checks. The temporary Spotless skip for the tester's src/it work is disclosed, not a gate change in this patch.
+
+This approves the dev patch, not completion of TD20's final acceptance sequence. Five consecutive final-code mutation runs, three full verifies without load, three full verifies under load, and tester scenario repetitions still require the orchestrator's consolidated evidence; they are not inferred from the focused developer runs or the single supplied mutation verify.

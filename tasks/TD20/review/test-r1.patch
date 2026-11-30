@@ -1,0 +1,39 @@
+diff --git a/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java b/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java
+index 509ad65..9e395cd 100644
+--- a/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java
++++ b/src/it/java/com/video2podcast/functional/MediaAssertionSteps.java
+@@ -483,7 +483,7 @@ public class MediaAssertionSteps {
+       }
+   }
+ 
+-  @Then("{string} exists in the job directory despite total elapsed time exceeding 1 second")
++  @Then("{string} exists in the job directory despite total elapsed time exceeding 5 seconds")
+   public void freshWait(String s) {
+     w.transcriptionSettled();
+     assertThat(w.job().resolve(s))
+@@ -492,7 +492,7 @@ public class MediaAssertionSteps {
+             w.whisper.baseUrl(), w.calls("sendMessage").stream().map(Event::text).toList())
+         .isRegularFile();
+     assertThat(System.nanoTime() - w.lastUpdateNanos)
+-        .isGreaterThan(Duration.ofSeconds(1).toNanos());
++        .isGreaterThan(Duration.ofSeconds(5).toNanos());
+   }
+ 
+   @Then("{string} is readable and contains the text returned for both chunks")
+diff --git a/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java b/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java
+index fee999c..2d899e2 100644
+--- a/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java
++++ b/src/it/java/com/video2podcast/functional/PipelineSetupSteps.java
+@@ -508,7 +508,11 @@ public class PipelineSetupSteps {
+ 
+   @Given("the Whisper mock's first attempt for {string} exceeds the answer timeout")
+   public void firstSlow(String s) {
+-    firstFailure(s, "answer timeout");
++    Answer a = Answer.json("{\"text\":\"Late\"}");
++    a.hold = w.hold();
++    w.chunkAnswers
++        .computeIfAbsent(s, k -> new java.util.concurrent.ConcurrentLinkedDeque<>())
++        .add(a);
+   }
+ 
+   @Given("^the Whisper mock returns JSON (.+) after (\\d+) milliseconds$")

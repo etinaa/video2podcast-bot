@@ -1,0 +1,915 @@
+diff --git a/src/main/java/com/video2podcast/bot/UrlMessageHandler.java b/src/main/java/com/video2podcast/bot/UrlMessageHandler.java
+index 2c1473d..cae3663 100644
+--- a/src/main/java/com/video2podcast/bot/UrlMessageHandler.java
++++ b/src/main/java/com/video2podcast/bot/UrlMessageHandler.java
+@@ -98,6 +98,7 @@ public class UrlMessageHandler {
+       if (LOG.isWarnEnabled()) {
+         LOG.warn("Could not send the queued message to chat {}", sender.chatId(), e);
+       }
++      queue.withdraw(future);
+       statusId.completeExceptionally(e);
+       return;
+     }
+diff --git a/src/main/java/com/video2podcast/job/JobQueue.java b/src/main/java/com/video2podcast/job/JobQueue.java
+index c04cd40..2f6386c 100644
+--- a/src/main/java/com/video2podcast/job/JobQueue.java
++++ b/src/main/java/com/video2podcast/job/JobQueue.java
+@@ -1,9 +1,11 @@
+ package com.video2podcast.job;
+ 
+ import java.time.Duration;
+-import java.util.Set;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
+ import java.util.concurrent.CompletableFuture;
+-import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.RejectedExecutionException;
+@@ -23,7 +25,23 @@ public class JobQueue implements AutoCloseable {
+ 
+   private final ExecutorService worker =
+       Executors.newSingleThreadExecutor(task -> new Thread(task, "job-worker"));
+-  private final Set<CompletableFuture<Void>> open = ConcurrentHashMap.newKeySet();
++
++  /**
++   * Guards {@link #open} and {@link #counted}; held for a few field updates, never across a task.
++   */
++  private final Object lock = new Object();
++
++  /** Every submission without a final outcome yet. */
++  private final Map<CompletableFuture<Void>, Entry> open = new HashMap<>();
++
++  private int counted;
++
++  /** A submission's bookkeeping; guarded by {@link #lock}. */
++  private static final class Entry {
++    boolean running;
++    boolean counted = true;
++  }
++
+   private final Duration shutdownWait;
+ 
+   public JobQueue() {
+@@ -45,25 +63,78 @@ public class JobQueue implements AutoCloseable {
+    */
+   public CompletableFuture<Void> submit(Runnable task) {
+     CompletableFuture<Void> result = new CompletableFuture<>();
+-    open.add(result);
++    synchronized (lock) {
++      open.put(result, new Entry());
++      counted++;
++    }
+     try {
+       worker.execute(() -> run(task, result));
+     } catch (RejectedExecutionException e) {
+-      open.remove(result);
++      synchronized (lock) {
++        release(open.remove(result));
++      }
+       throw e;
+     }
+     return result;
+   }
+ 
+   /**
+-   * How many tasks are waiting or running, which is also the position a new task would get. A task
+-   * stops counting before the queue completes its future.
++   * Releases the position of a submission nobody will wait for, such as a link whose "Queued"
++   * message Telegram rejected. A task that has not started is removed and its future cancelled in
++   * one step, so it never runs. A task that is running is neither cancelled nor interrupted: it
++   * only stops counting in {@link #size()} and ends by itself. Dependents of the cancelled future
++   * run under this queue's lock (it is reentrant): they must not block or wait for another thread
++   * that needs the queue.
++   *
++   * @return true if this call released the submission; false if it was finished, cancelled by
++   *     {@link #close()}, withdrawn before, or not submitted here
++   */
++  public boolean withdraw(CompletableFuture<Void> submission) {
++    synchronized (lock) {
++      Entry entry = open.get(submission);
++      if (entry == null) {
++        return false;
++      }
++      if (entry.running) {
++        boolean released = entry.counted;
++        release(entry);
++        return released;
++      }
++      open.remove(submission);
++      release(entry);
++      submission.cancel(false);
++      return true;
++    }
++  }
++
++  /**
++   * How many submissions will still do work, which is also the position a new task would get. A
++   * withdrawn task and a finished one no longer count, and a task stops counting before the queue
++   * completes its future.
+    */
+   public int size() {
+-    return open.size();
++    synchronized (lock) {
++      return counted;
++    }
++  }
++
++  /** Must be called under {@link #lock}. */
++  private void release(Entry entry) {
++    if (entry != null && entry.counted) {
++      entry.counted = false;
++      counted--;
++    }
+   }
+ 
+   private void run(Runnable task, CompletableFuture<Void> result) {
++    synchronized (lock) {
++      Entry entry = open.get(result);
++      if (entry == null) {
++        // Withdrawn or cancelled by close(): that party already ended the future, complete nothing.
++        return;
++      }
++      entry.running = true;
++    }
+     Throwable failure = new IllegalStateException("Queued task ended abnormally");
+     try {
+       if (!result.isDone()) {
+@@ -74,8 +145,10 @@ public class JobQueue implements AutoCloseable {
+       LOG.error("Queued task failed", e);
+       failure = e;
+     } finally {
+-      // Leave the open set first, so size() is already correct when the future's waiters run.
+-      open.remove(result);
++      // Leave the open map first, so size() is already correct when the future's waiters run.
++      synchronized (lock) {
++        release(open.remove(result));
++      }
+       // An Error skips both branches above and keeps the "abnormal" failure; the future must still
+       // complete so nobody waits forever.
+       if (failure == null) {
+@@ -94,6 +167,8 @@ public class JobQueue implements AutoCloseable {
+       if (!worker.awaitTermination(shutdownWait.toMillis(), TimeUnit.MILLISECONDS)) {
+         LOG.warn("Job queue did not finish within {}, stopping it", shutdownWait);
+         abandonUnfinished();
++      } else {
++        cancelUnfinished();
+       }
+     } catch (InterruptedException e) {
+       abandonUnfinished();
+@@ -106,10 +181,20 @@ public class JobQueue implements AutoCloseable {
+    * that waits for a result hangs, and they stop counting toward {@link #size()}.
+    */
+   private void abandonUnfinished() {
++    // Cancel first: once the worker is interrupted a fast task could end and complete its future
++    // with the interrupt's exception before the cancel, and the future must read "stopped".
++    cancelUnfinished();
+     worker.shutdownNow();
+-    open.forEach(result -> {
+-      result.cancel(false);
+-      open.remove(result);
+-    });
++  }
++
++  /** Cancels every future that still has no outcome, a withdrawn running one included. */
++  private void cancelUnfinished() {
++    synchronized (lock) {
++      // Copy first: a dependent of a cancelled future may call back into this queue.
++      List<CompletableFuture<Void>> unfinished = new ArrayList<>(open.keySet());
++      open.values().forEach(this::release);
++      open.clear();
++      unfinished.forEach(result -> result.cancel(false));
++    }
+   }
+ }
+diff --git a/src/main/java/com/video2podcast/summary/OllamaLlmClient.java b/src/main/java/com/video2podcast/summary/OllamaLlmClient.java
+index 5cc93e4..44430c2 100644
+--- a/src/main/java/com/video2podcast/summary/OllamaLlmClient.java
++++ b/src/main/java/com/video2podcast/summary/OllamaLlmClient.java
+@@ -13,6 +13,8 @@ import java.util.concurrent.Executors;
+ import java.util.concurrent.Future;
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.TimeoutException;
++import java.util.concurrent.atomic.AtomicLong;
++import java.util.function.LongSupplier;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ import org.springframework.ai.chat.messages.SystemMessage;
+@@ -31,13 +33,21 @@ public final class OllamaLlmClient implements LlmClient {
+   private static final double TEMPERATURE = 0.2;
+   private static final ExecutorService CALLS = Executors.newVirtualThreadPerTaskExecutor();
+   private static final String KEEP_ALIVE = "10m";
++  private static final long NO_FAILURE = Long.MIN_VALUE;
+ 
+   private final ChatModel chat;
+   private final String model;
+   private final int numCtx;
+   private final Duration timeout;
++  private final LongSupplier nanoClock;
+ 
+   public OllamaLlmClient(ChatModel chat, String model, int numCtx, Duration timeout) {
++    this(chat, model, numCtx, timeout, System::nanoTime);
++  }
++
++  OllamaLlmClient(
++      ChatModel chat, String model, int numCtx, Duration timeout, LongSupplier nanoClock) {
++    this.nanoClock = nanoClock;
+     this.chat = chat;
+     this.model = model;
+     this.numCtx = numCtx;
+@@ -60,18 +70,36 @@ public final class OllamaLlmClient implements LlmClient {
+   }
+ 
+   /**
+-   * The transport's read timeout only covers the wait for the response headers, so the whole call
+-   * gets one deadline here; an answer that stalls in the body is cut off by the interrupt.
++   * The whole call gets one deadline here. The transport has its own timer with the same value
++   * (read timeout), which closes a stalled body at that moment and fails the read with a plain
++   * {@link java.io.IOException}; whichever timer acts first, a failure that comes at or after the
++   * deadline is a timeout (see {@link #failure}).
+    */
+   private ChatResponse callWithin(Prompt prompt) throws LlmException {
+-    Future<ChatResponse> call = CALLS.submit(() -> chat.call(prompt));
++    AtomicLong failedAt = new AtomicLong(NO_FAILURE);
++    long start = nanoClock.getAsLong();
++    Future<ChatResponse> call =
++        CALLS.submit(() -> {
++          boolean answered = false;
++          try {
++            ChatResponse response = chat.call(prompt);
++            answered = true;
++            return response;
++          } finally {
++            if (!answered) {
++              failedAt.set(nanoClock.getAsLong());
++            }
++          }
++        });
+     try {
+       return call.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+     } catch (TimeoutException e) {
+       call.cancel(true);
+       throw new LlmException("Ollama did not answer in time", LlmException.Reason.TIMEOUT, e);
+     } catch (ExecutionException e) {
+-      throw failure(e);
++      long failed = failedAt.get();
++      boolean atDeadline = failed != NO_FAILURE && failed - start >= timeout.toNanos();
++      throw failure(e, atDeadline);
+     } catch (InterruptedException e) {
+       call.cancel(true);
+       Thread.currentThread().interrupt();
+@@ -98,16 +126,19 @@ public final class OllamaLlmClient implements LlmClient {
+     return new LlmReply(content.strip(), promptTokens);
+   }
+ 
+-  private static LlmException failure(Throwable e) {
++  /** A connection type wins at any time; then a failure at the deadline; then a timeout type. */
++  private static LlmException failure(Throwable e, boolean atDeadline) {
++    boolean timeoutType = false;
+     for (Throwable t = e; t != null; t = t.getCause()) {
+       if (t instanceof HttpConnectTimeoutException
+           || t instanceof ConnectException
+           || t instanceof UnresolvedAddressException) {
+         return new LlmException("No connection to Ollama", LlmException.Reason.CONNECTION, e);
+       }
+-      if (t instanceof HttpTimeoutException || t instanceof SocketTimeoutException) {
+-        return new LlmException("Ollama did not answer in time", LlmException.Reason.TIMEOUT, e);
+-      }
++      timeoutType |= t instanceof HttpTimeoutException || t instanceof SocketTimeoutException;
++    }
++    if (atDeadline || timeoutType) {
++      return new LlmException("Ollama did not answer in time", LlmException.Reason.TIMEOUT, e);
+     }
+     if (LOG.isWarnEnabled()) {
+       LOG.warn("Ollama request failed: {}", abbreviate(e.getMessage()));
+diff --git a/src/test/java/com/video2podcast/bot/UrlMessageHandlerTest.java b/src/test/java/com/video2podcast/bot/UrlMessageHandlerTest.java
+index d7a6ad2..2bf2ab7 100644
+--- a/src/test/java/com/video2podcast/bot/UrlMessageHandlerTest.java
++++ b/src/test/java/com/video2podcast/bot/UrlMessageHandlerTest.java
+@@ -61,6 +61,7 @@ class UrlMessageHandlerTest {
+     volatile long editDelayMillis;
+     volatile String rejectedText;
+     volatile CountDownLatch blockSend;
++    volatile boolean blocked;
+ 
+     @Override
+     public int sendMessage(long chatId, String html, List<InlineButton> buttons) {
+@@ -92,6 +93,7 @@ class UrlMessageHandlerTest {
+     private void awaitBlock() {
+       CountDownLatch latch = blockSend;
+       if (latch != null) {
++        blocked = true;
+         try {
+           latch.await(10, TimeUnit.SECONDS);
+         } catch (InterruptedException e) {
+@@ -259,6 +261,7 @@ class UrlMessageHandlerTest {
+     assertThat(appender.list)
+         .filteredOn(e -> e.getLevel() == Level.WARN)
+         .extracting(ILoggingEvent::getFormattedMessage)
++        .filteredOn(m -> m.startsWith("Job " + request.getValue().jobId() + " "))
+         .containsExactly(
+             "Job "
+                 + request.getValue().jobId()
+@@ -384,6 +387,55 @@ class UrlMessageHandlerTest {
+     assertThat(gateway.calls).isEmpty();
+   }
+ 
++  @Test
++  void aRejectedQueuedMessageBehindARunningJobDoesNotInflateTheNextPosition() throws Exception {
++    CountDownLatch started = new CountDownLatch(1);
++    CountDownLatch release = new CountDownLatch(1);
++    doAnswer(
++            call -> {
++              started.countDown();
++              release.await(30, TimeUnit.SECONDS);
++              return null;
++            })
++        .doNothing()
++        .when(pipeline)
++        .run(any(), any());
++    try {
++      handler.handle(SENDER, URL);
++      assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
++      gateway.rejectedText = "Queued: position 2";
++
++      handler.handle(SENDER, URL);
++
++      assertThat(queue.size()).isEqualTo(1);
++      gateway.rejectedText = null;
++      handler.handle(SENDER, URL);
++      assertThat(gateway.calls)
++          .containsExactly("send Queued: position 1", "send Queued: position 2");
++      assertThat(gateway.calls).doesNotContain("send " + FAILED);
++    } finally {
++      release.countDown();
++    }
++    await(() -> gateway.edits.size() == 2);
++    verify(pipeline, org.mockito.Mockito.times(2)).run(any(), any());
++  }
++
++  @Test
++  void aRejectedQueuedMessageOnAnIdleQueueLeavesTheNextPositionAtOne() throws Exception {
++    gateway.rejectedText = "Queued: position 1";
++    handler.handle(SENDER, URL);
++    gateway.rejectedText = null;
++
++    handler.handle(SENDER, URL);
++
++    assertThat(gateway.calls).contains("send Queued: position 1");
++    assertThat(gateway.sent)
++        .extracting(RecordingGateway.Sent::html)
++        .containsExactly("Queued: position 1");
++    await(() -> gateway.edits.size() == 1);
++    verify(pipeline).run(any(), any());
++  }
++
+   @Test
+   void theNextJobStillRunsAfterAFailedQueuedMessage() throws Exception {
+     gateway.failSends = true;
+@@ -485,7 +537,8 @@ class UrlMessageHandlerTest {
+     CountDownLatch slowSend = new CountDownLatch(1);
+     gateway.blockSend = slowSend;
+     Thread sender = Thread.ofVirtual().start(() -> impatient.handle(SENDER, URL));
+-    Thread.sleep(300);
++    await(() -> gateway.blocked);
++    Thread.sleep(1000); // 20x the status wait; a longer sleep cannot fail the test
+     gateway.blockSend = null;
+     slowSend.countDown();
+     sender.join(10_000);
+diff --git a/src/test/java/com/video2podcast/job/HealthChecksTest.java b/src/test/java/com/video2podcast/job/HealthChecksTest.java
+index 9b0eacc..6e78446 100644
+--- a/src/test/java/com/video2podcast/job/HealthChecksTest.java
++++ b/src/test/java/com/video2podcast/job/HealthChecksTest.java
+@@ -136,7 +136,7 @@ class HealthChecksTest {
+ 
+     assertThat(health.whisper()).isEqualTo(ProbeResult.down("no answer in time"));
+     assertThat(health.ollama()).isEqualTo(ProbeResult.down("no answer in time"));
+-    assertThat(took).isBetween(Duration.ofMillis(1000), Duration.ofMillis(3500));
++    assertThat(took).isBetween(Duration.ofMillis(1000), Duration.ofSeconds(15));
+   }
+ 
+   @Test
+@@ -238,7 +238,7 @@ class HealthChecksTest {
+       assertThat(health.whisper()).isEqualTo(ProbeResult.down("no answer in time"));
+       assertThat(health.ollama()).isEqualTo(ProbeResult.down("no answer in time"));
+       assertThat(release.getCount()).isEqualTo(1);
+-      assertThat(took).isLessThan(Duration.ofMillis(3500));
++      assertThat(took).isLessThan(Duration.ofSeconds(15));
+     } finally {
+       release.countDown();
+     }
+@@ -264,7 +264,7 @@ class HealthChecksTest {
+     try {
+       long start = System.nanoTime();
+       checks.check();
+-      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
++      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
+     } finally {
+       release.countDown();
+     }
+diff --git a/src/test/java/com/video2podcast/job/JobQueueTest.java b/src/test/java/com/video2podcast/job/JobQueueTest.java
+index 5094ad8..e6c2a87 100644
+--- a/src/test/java/com/video2podcast/job/JobQueueTest.java
++++ b/src/test/java/com/video2podcast/job/JobQueueTest.java
+@@ -203,6 +203,15 @@ class JobQueueTest {
+     appender.start();
+     logger.addAppender(appender);
+     try {
++      try (JobQueue other = new JobQueue(Duration.ofMillis(200))) {
++        // Another queue's failure lands in the same logger, as a stray task of another test would.
++        CompletableFuture<Void> foreign =
++            other.submit(() -> {
++              throw new IllegalStateException("foreign");
++            });
++        assertThatThrownBy(() -> foreign.get(5, TimeUnit.SECONDS))
++            .isInstanceOf(ExecutionException.class);
++      }
+       IllegalStateException thrown = new IllegalStateException("boom");
+       CompletableFuture<Void> failing =
+           queue.submit(() -> {
+@@ -212,11 +221,14 @@ class JobQueueTest {
+           .isInstanceOf(ExecutionException.class);
+ 
+       List<ILoggingEvent> errors =
+-          appender.list.stream().filter(event -> event.getLevel() == Level.ERROR).toList();
++          appender.list.stream()
++              .filter(event -> event.getLevel() == Level.ERROR)
++              .filter(event ->
++                  event.getThrowableProxy() instanceof ThrowableProxy proxy
++                      && proxy.getThrowable() == thrown)
++              .toList();
+       assertThat(errors).hasSize(1);
+       assertThat(errors.get(0).getFormattedMessage()).isEqualTo("Queued task failed");
+-      assertThat(((ThrowableProxy) errors.get(0).getThrowableProxy()).getThrowable())
+-          .isSameAs(thrown);
+     } finally {
+       logger.detachAppender(appender);
+       appender.stop();
+@@ -327,6 +339,175 @@ class JobQueueTest {
+     assertThat(queue.size()).isZero();
+   }
+ 
++  @Test
++  void anAbandoningCloseCancelsTheRunningTaskBeforeInterruptingIt() throws Exception {
++    JobQueue closing = new JobQueue(Duration.ofMillis(50));
++    CountDownLatch started = new CountDownLatch(1);
++    CountDownLatch interrupted = new CountDownLatch(1);
++    java.util.concurrent.atomic.AtomicBoolean interruptedSeen =
++        new java.util.concurrent.atomic.AtomicBoolean();
++    CompletableFuture<Void> running =
++        closing.submit(() -> {
++          started.countDown();
++          try {
++            new CountDownLatch(1).await();
++          } catch (InterruptedException e) {
++            interruptedSeen.set(true);
++            interrupted.countDown();
++          }
++        });
++    AtomicReference<Boolean> seenWhenFired = new AtomicReference<>();
++    running.whenComplete((result, error) -> seenWhenFired.set(interruptedSeen.get()));
++    await(started);
++
++    closing.close();
++
++    assertThat(seenWhenFired.get()).isFalse();
++    assertThat(running).isCancelled();
++    assertThat(interrupted.await(10, TimeUnit.SECONDS)).isTrue();
++    assertThat(running).isCancelled();
++    assertThat(closing.size()).isZero();
++  }
++
++  /** Holds the worker in a first task until {@code release} is counted down. */
++  private CompletableFuture<Void> hold(CountDownLatch started, CountDownLatch release) {
++    return queue.submit(() -> {
++      started.countDown();
++      await(release);
++    });
++  }
++
++  @Test
++  void aWithdrawnQueuedTaskStopsCountingIsCancelledAndNeverRuns() throws Exception {
++    CountDownLatch started = new CountDownLatch(1);
++    CountDownLatch release = new CountDownLatch(1);
++    AtomicInteger ran = new AtomicInteger();
++    hold(started, release);
++    await(started);
++    CompletableFuture<Void> second = queue.submit(ran::incrementAndGet);
++
++    assertThat(queue.withdraw(second)).isTrue();
++
++    assertThat(queue.size()).isEqualTo(1);
++    assertThat(second).isCancelled();
++    assertThat(queue.withdraw(second)).isFalse();
++    assertThat(queue.size()).isEqualTo(1);
++    release.countDown();
++    queue.submit(() -> {}).get(10, TimeUnit.SECONDS);
++    assertThat(ran).hasValue(0);
++    assertThat(second).isCancelled();
++    assertThat(queue.size()).isZero();
++  }
++
++  @Test
++  void aWithdrawnRunningTaskStopsCountingButIsNotCancelledOrInterrupted() throws Exception {
++    CountDownLatch started = new CountDownLatch(1);
++    CountDownLatch release = new CountDownLatch(1);
++    AtomicReference<Boolean> interrupted = new AtomicReference<>();
++    CompletableFuture<Void> running =
++        queue.submit(() -> {
++          started.countDown();
++          await(release);
++          interrupted.set(Thread.currentThread().isInterrupted());
++        });
++    await(started);
++
++    assertThat(queue.withdraw(running)).isTrue();
++
++    assertThat(queue.size()).isZero();
++    assertThat(running).isNotDone();
++    assertThat(queue.withdraw(running)).isFalse();
++    CompletableFuture<Void> next = queue.submit(() -> {});
++    assertThat(queue.size()).isEqualTo(1);
++    release.countDown();
++    running.get(10, TimeUnit.SECONDS);
++    next.get(10, TimeUnit.SECONDS);
++    assertThat(interrupted.get()).isFalse();
++    assertThat(running).isNotCancelled();
++    assertThat(queue.size()).isZero();
++  }
++
++  @Test
++  void withdrawingAFinishedAClosedOrAForeignSubmissionChangesNothing() throws Exception {
++    CompletableFuture<Void> done = queue.submit(() -> {});
++    done.get(10, TimeUnit.SECONDS);
++    CompletableFuture<Void> foreign = new CompletableFuture<>();
++    CountDownLatch started = new CountDownLatch(1);
++    CountDownLatch release = new CountDownLatch(1);
++    hold(started, release);
++    await(started);
++
++    assertThat(queue.withdraw(done)).isFalse();
++    assertThat(queue.withdraw(foreign)).isFalse();
++    assertThat(foreign).isNotDone();
++    assertThat(queue.size()).isEqualTo(1);
++    release.countDown();
++    queue.close();
++    assertThat(queue.withdraw(done)).isFalse();
++    assertThat(queue.size()).isZero();
++  }
++
++  @Test
++  void aWithdrawnRunningTaskIsCancelledByAnAbandoningClose() throws Exception {
++    JobQueue closing = new JobQueue(Duration.ofMillis(50));
++    CountDownLatch started = new CountDownLatch(1);
++    CompletableFuture<Void> running =
++        closing.submit(() -> {
++          started.countDown();
++          sleep(60_000);
++        });
++    await(started);
++    CompletableFuture<Void> waiting = closing.submit(() -> {});
++    closing.withdraw(running);
++    closing.withdraw(waiting);
++
++    closing.close();
++
++    assertThat(running).isCancelled();
++    assertThat(waiting).isCancelled();
++    assertThat(closing.size()).isZero();
++    assertThat(closing.withdraw(running)).isFalse();
++  }
++
++  @Test
++  void aGracefulCloseAfterAWithdrawalLeavesNothingPending() throws Exception {
++    CountDownLatch started = new CountDownLatch(1);
++    CountDownLatch release = new CountDownLatch(1);
++    CompletableFuture<Void> first = hold(started, release);
++    await(started);
++    CompletableFuture<Void> second = queue.submit(() -> {});
++    queue.withdraw(second);
++    release.countDown();
++
++    queue.close();
++
++    assertThat(first).isCompleted();
++    assertThat(second).isCancelled();
++    assertThat(queue.size()).isZero();
++    assertThat(queue.withdraw(second)).isFalse();
++  }
++
++  @Test
++  void aDependentOfAWithdrawnFutureMayAskTheQueueWithoutDeadlock() throws Exception {
++    CountDownLatch started = new CountDownLatch(1);
++    CountDownLatch release = new CountDownLatch(1);
++    hold(started, release);
++    await(started);
++    CompletableFuture<Void> second = queue.submit(() -> {});
++    AtomicInteger sizeSeen = new AtomicInteger(-1);
++    AtomicReference<CompletableFuture<Void>> resubmitted = new AtomicReference<>();
++    second.whenComplete((result, error) -> {
++      sizeSeen.set(queue.size());
++      resubmitted.set(queue.submit(() -> {}));
++    });
++
++    assertThat(queue.withdraw(second)).isTrue();
++
++    assertThat(sizeSeen).hasValue(1);
++    release.countDown();
++    resubmitted.get().get(10, TimeUnit.SECONDS);
++  }
++
+   private static String slow(String value) {
+     sleep(50);
+     return value;
+diff --git a/src/test/java/com/video2podcast/media/DefaultProcessRunnerTest.java b/src/test/java/com/video2podcast/media/DefaultProcessRunnerTest.java
+index de588c6..f669754 100644
+--- a/src/test/java/com/video2podcast/media/DefaultProcessRunnerTest.java
++++ b/src/test/java/com/video2podcast/media/DefaultProcessRunnerTest.java
+@@ -104,7 +104,7 @@ class DefaultProcessRunnerTest {
+         .isInstanceOfSatisfying(
+             JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.TIMEOUT));
+ 
+-    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(12));
++    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
+     long childPid = Long.parseLong(Files.readString(pidFile).trim());
+     Optional<ProcessHandle> child = ProcessHandle.of(childPid);
+     for (int i = 0; i < 50 && child.isPresent() && child.get().isAlive(); i++) {
+@@ -128,7 +128,7 @@ class DefaultProcessRunnerTest {
+     }
+ 
+     Duration took = Duration.ofNanos(System.nanoTime() - start);
+-    assertThat(took).isGreaterThan(Duration.ofSeconds(3)).isLessThan(Duration.ofSeconds(9));
++    assertThat(took).isGreaterThan(Duration.ofSeconds(3)).isLessThan(Duration.ofSeconds(20));
+     assertThat(result.exitCode()).isZero();
+     assertThat(result.stdout()).isEqualTo("hello\n");
+   }
+@@ -288,7 +288,7 @@ class DefaultProcessRunnerTest {
+         .isSameAs(stop);
+ 
+     assertThat(calls).hasValue(2);
+-    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(10));
++    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
+   }
+ 
+   @Test
+diff --git a/src/test/java/com/video2podcast/media/EgressProxyTest.java b/src/test/java/com/video2podcast/media/EgressProxyTest.java
+index 0b1f6ff..d27124f 100644
+--- a/src/test/java/com/video2podcast/media/EgressProxyTest.java
++++ b/src/test/java/com/video2podcast/media/EgressProxyTest.java
+@@ -794,14 +794,14 @@ class EgressProxyTest {
+   void aSlowTunnelDoesNotTimeOutAfterTheHead() throws Exception {
+     try (EgressProxy quick =
+         new EgressProxy(
+-            this::answer, this::toUpstream, Duration.ofSeconds(1), Duration.ofMillis(300), 4)) {
++            this::answer, this::toUpstream, Duration.ofSeconds(1), Duration.ofSeconds(2), 4)) {
+       quick.start();
+       EgressProxy.Lease quickLease = quick.open();
+       try (Socket socket = new Socket(LOOPBACK, quick.port())) {
+         socket.setSoTimeout(5000);
+         send(socket, connectHead("public.test:443", auth(quickLease)) + "\r\n\r\n");
+         assertThat(status(readHead(socket.getInputStream()))).startsWith("HTTP/1.1 200");
+-        Thread.sleep(700);
++        Thread.sleep(2500);
+         send(socket, "ping");
+         assertThat(new String(socket.getInputStream().readNBytes(4), StandardCharsets.ISO_8859_1))
+             .isEqualTo("ping");
+@@ -855,14 +855,14 @@ class EgressProxyTest {
+ 
+   @Test
+   void anUpstreamThatKeepsAnsweringAfterAClientHalfCloseIsNotCut() throws Exception {
+-    Duration idle = Duration.ofMillis(300);
+-    int chunks = 9;
++    Duration idle = Duration.ofSeconds(1);
++    int chunks = 20;
+     upstreamHandler =
+         socket -> {
+           try (socket) {
+             socket.getInputStream().read();
+             for (int i = 0; i < chunks; i++) {
+-              Thread.sleep(idle.toMillis() / 3);
++              Thread.sleep(idle.toMillis() / 10);
+               socket.getOutputStream().write('x');
+               socket.getOutputStream().flush();
+             }
+diff --git a/src/test/java/com/video2podcast/summary/OllamaLlmClientTest.java b/src/test/java/com/video2podcast/summary/OllamaLlmClientTest.java
+index 2bd015e..1408146 100644
+--- a/src/test/java/com/video2podcast/summary/OllamaLlmClientTest.java
++++ b/src/test/java/com/video2podcast/summary/OllamaLlmClientTest.java
+@@ -376,7 +376,7 @@ class OllamaLlmClientTest {
+   void aSlowAnswerTimesOutAfterTheConfiguredTimeout() {
+     server.stubFor(
+         post(urlEqualTo("/api/chat"))
+-            .willReturn(aResponse().withStatus(200).withBody("{}").withFixedDelay(3000)));
++            .willReturn(aResponse().withStatus(200).withBody("{}").withFixedDelay(60_000)));
+     LlmClient slow = clientFor(config(server.baseUrl(), Duration.ofMillis(300)));
+ 
+     long start = System.nanoTime();
+@@ -384,12 +384,13 @@ class OllamaLlmClientTest {
+     Duration took = Duration.ofNanos(System.nanoTime() - start);
+ 
+     assertThat(e.reason()).isEqualTo(LlmException.Reason.TIMEOUT);
+-    assertThat(took).isLessThan(Duration.ofSeconds(2));
++    assertThat(took).isLessThan(Duration.ofSeconds(15));
+     server.verify(1, postRequestedFor(urlEqualTo("/api/chat")));
+   }
+ 
+   @Test
+   void aStallAfterTheHeadersAndPartialBodyTimesOut() throws Exception {
++    java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+     try (ServerSocket socket = new ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
+         java.util.concurrent.ExecutorService executor =
+             java.util.concurrent.Executors.newSingleThreadExecutor()) {
+@@ -404,7 +405,8 @@ class OllamaLlmClientTest {
+                       + "Content-Length: 1000\r\n\r\n{\"message\":{\"role\":\"assi")
+                   .getBytes(StandardCharsets.UTF_8));
+           out.flush();
+-          Thread.sleep(2500);
++          // The peer never ends the call by itself: it waits for the test to release it.
++          release.await(60, java.util.concurrent.TimeUnit.SECONDS);
+         } catch (IOException | InterruptedException e) {
+           // the client gave up first
+         }
+@@ -414,16 +416,96 @@ class OllamaLlmClientTest {
+           clientFor(config("http://localhost:" + socket.getLocalPort(), Duration.ofMillis(500)));
+ 
+       long start = System.nanoTime();
+-      LlmException e = failure(stalled);
++      LlmException e;
++      try {
++        e = failure(stalled);
++      } finally {
++        release.countDown();
++      }
+ 
+       assertThat(e.reason()).isEqualTo(LlmException.Reason.TIMEOUT);
+-      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(2));
++      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
+     }
+   }
+ 
++  /** A fake clock that returns the given readings in order and the last one after that. */
++  private static java.util.function.LongSupplier clock(long... readings) {
++    java.util.concurrent.atomic.AtomicInteger next =
++        new java.util.concurrent.atomic.AtomicInteger();
++    return () -> readings[Math.min(next.getAndIncrement(), readings.length - 1)];
++  }
++
++  private static LlmException failureWith(RuntimeException thrown, long... clockReadings) {
++    ChatModel chat = mock(ChatModel.class);
++    when(chat.call(any(Prompt.class))).thenThrow(thrown);
++    return failure(
++        new OllamaLlmClient(chat, "m", 8192, Duration.ofSeconds(1), clock(clockReadings)));
++  }
++
++  private static final long SECOND = Duration.ofSeconds(1).toNanos();
++
++  @Test
++  void anIoFailureAtTheDeadlineIsATimeout() {
++    assertThat(
++            failureWith(new ResourceAccessException("I/O", new IOException("closed")), 0, SECOND)
++                .reason())
++        .isEqualTo(LlmException.Reason.TIMEOUT);
++  }
++
++  @Test
++  void anIoFailureAfterTheDeadlineIsATimeout() {
++    assertThat(
++            failureWith(
++                    new ResourceAccessException("I/O", new IOException("closed")), 0, SECOND + 5)
++                .reason())
++        .isEqualTo(LlmException.Reason.TIMEOUT);
++  }
++
++  @Test
++  void anIoFailureOneNanosecondBeforeTheDeadlineIsOther() {
++    assertThat(
++            failureWith(
++                    new ResourceAccessException("I/O", new IOException("closed")), 0, SECOND - 1)
++                .reason())
++        .isEqualTo(LlmException.Reason.OTHER);
++  }
++
++  @Test
++  void theDeadlineIsMeasuredFromTheStartOfTheCall() {
++    assertThat(
++            failureWith(
++                    new ResourceAccessException("I/O", new IOException("closed")),
++                    5 * SECOND,
++                    5 * SECOND + SECOND - 1)
++                .reason())
++        .isEqualTo(LlmException.Reason.OTHER);
++  }
++
++  @ParameterizedTest
++  @ValueSource(ints = {0, 1})
++  void aConnectionFailureAfterTheDeadlineIsStillAConnectionFailure(int kind) {
++    IOException cause =
++        kind == 0 ? new ConnectException("refused") : new HttpConnectTimeoutException("connect");
++
++    assertThat(
++            failureWith(new ResourceAccessException("I/O", cause), 0, SECOND + 10 * SECOND)
++                .reason())
++        .isEqualTo(LlmException.Reason.CONNECTION);
++  }
++
++  @Test
++  void aTimeoutTypeBeforeTheDeadlineIsATimeout() {
++    assertThat(
++            failureWith(new ResourceAccessException("I/O", new HttpTimeoutException("t")), 0, 0)
++                .reason())
++        .isEqualTo(LlmException.Reason.TIMEOUT);
++  }
++
+   @Test
+   void aStreamClosedBeforeTheTimeoutIsNotATimeout() {
+-    assertThat(failureWith(new ResourceAccessException("I/O", new IOException("closed"))).reason())
++    assertThat(
++            failureWith(new ResourceAccessException("I/O", new IOException("closed")), 0, 0)
++                .reason())
+         .isEqualTo(LlmException.Reason.OTHER);
+   }
+ 
+diff --git a/src/test/java/com/video2podcast/summary/OllamaProbeTest.java b/src/test/java/com/video2podcast/summary/OllamaProbeTest.java
+index 1dba242..dc37565 100644
+--- a/src/test/java/com/video2podcast/summary/OllamaProbeTest.java
++++ b/src/test/java/com/video2podcast/summary/OllamaProbeTest.java
+@@ -65,7 +65,7 @@ class OllamaProbeTest {
+ 
+   @Test
+   void reportsNoAnswerInTime() {
+-    server.stubFor(get(urlEqualTo("/api/version")).willReturn(aResponse().withFixedDelay(1500)));
++    server.stubFor(get(urlEqualTo("/api/version")).willReturn(aResponse().withFixedDelay(60_000)));
+ 
+     assertThat(new OllamaProbe(server.baseUrl()).probe(Duration.ofMillis(200)))
+         .isEqualTo(ProbeResult.down("no answer in time"));
+diff --git a/src/test/java/com/video2podcast/transcript/TranscriptionAssembledTest.java b/src/test/java/com/video2podcast/transcript/TranscriptionAssembledTest.java
+index 600fbd9..c932481 100644
+--- a/src/test/java/com/video2podcast/transcript/TranscriptionAssembledTest.java
++++ b/src/test/java/com/video2podcast/transcript/TranscriptionAssembledTest.java
+@@ -94,7 +94,7 @@ class TranscriptionAssembledTest {
+   void twoDelayedAnswersEndInFailedAfterExactlyTwoAttempts() throws IOException {
+     Path c0 = chunk("chunk-000.wav", 10);
+     Path c1 = chunk("chunk-001.wav", 10);
+-    answer("chunk-000.wav", "late", 1500);
++    answer("chunk-000.wav", "late", 60_000);
+ 
+     assertThatThrownBy(() -> run(client(Duration.ofMillis(300)), List.of(c0, c1)))
+         .isInstanceOfSatisfying(
+@@ -120,7 +120,10 @@ class TranscriptionAssembledTest {
+             .withRequestBody(containing("filename=\"chunk-000.wav\""))
+             .willSetStateTo("retry")
+             .willReturn(
+-                aResponse().withStatus(200).withBody("{\"text\":\"late\"}").withFixedDelay(2500)));
++                aResponse()
++                    .withStatus(200)
++                    .withBody("{\"text\":\"late\"}")
++                    .withFixedDelay(60_000)));
+     server.stubFor(
+         post(urlEqualTo("/inference"))
+             .inScenario("c0")
+@@ -130,9 +133,9 @@ class TranscriptionAssembledTest {
+                 aResponse()
+                     .withStatus(200)
+                     .withBody("{\"text\":\"First\",\"language\":\"english\"}")
+-                    .withFixedDelay(700)));
+-    answer("chunk-001.wav", "Last", 700);
+-    Duration timeout = Duration.ofSeconds(1);
++                    .withFixedDelay(300)));
++    answer("chunk-001.wav", "Last", 300);
++    Duration timeout = Duration.ofSeconds(3);
+ 
+     long start = System.nanoTime();
+     Path transcript = run(client(timeout), List.of(c0, c1));
+@@ -140,7 +143,7 @@ class TranscriptionAssembledTest {
+ 
+     assertThat(Files.readString(transcript)).isEqualTo("First Last\n");
+     assertThat(received()).containsExactly("chunk-000.wav", "chunk-000.wav", "chunk-001.wav");
+-    assertThat(elapsed).isGreaterThan(timeout.plusMillis(1400));
++    assertThat(elapsed).isGreaterThan(timeout.plusMillis(600));
+     assertThat(progress).containsExactly("1/2", "2/2");
+   }
+ 
+diff --git a/src/test/java/com/video2podcast/transcript/WhisperClientTest.java b/src/test/java/com/video2podcast/transcript/WhisperClientTest.java
+index a558904..4fb8b02 100644
+--- a/src/test/java/com/video2podcast/transcript/WhisperClientTest.java
++++ b/src/test/java/com/video2podcast/transcript/WhisperClientTest.java
+@@ -321,7 +321,7 @@ class WhisperClientTest {
+   void answerTimeoutIsNotAConnectionError() {
+     server.stubFor(
+         post(urlEqualTo("/inference"))
+-            .willReturn(aResponse().withStatus(200).withBody(OK).withFixedDelay(2000)));
++            .willReturn(aResponse().withStatus(200).withBody(OK).withFixedDelay(60_000)));
+ 
+     WhisperException e =
+         catchWhisper(
+@@ -416,7 +416,7 @@ class WhisperClientTest {
+   void probeReportsNoAnswerInTime() {
+     server.stubFor(
+         com.github.tomakehurst.wiremock.client.WireMock.get(urlEqualTo("/"))
+-            .willReturn(aResponse().withFixedDelay(1500)));
++            .willReturn(aResponse().withFixedDelay(60_000)));
+ 
+     ProbeResult result = client().probe(Duration.ofMillis(200));
+ 

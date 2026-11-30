@@ -163,10 +163,12 @@ Answers to the questions of the orchestrator:
 R1. Do not race two timers in a test with less than a 10x margin: a late attempt is held open (a socket that
     never answers, or a delay of 60 s that the test does not wait for); an attempt that must succeed answers
     in at most a tenth of the timeout.
-R2. An upper time bound (`isLessThan`) only guards against a hang: at least 10x the work and at least 10 s,
+R2. An upper time bound (`isLessThan`) only guards against a hang: at least 10x the **product's own worst
+    case** for that call (not the normal time: for the process runner 1 s timeout + 5 s cleanup = 6 s, so 60 s) and at least 10 s,
     **and below the point where the peer would end the call by itself** (a stub sleep, a delay, a child
     process's own end). If the bound is raised past that point, hold the peer open longer than the bound
-    (released in `finally`); otherwise a client that waits for the peer would pass. A lower bound is safe.
+    (released in `finally`); otherwise a client that waits for the peer would pass. A lower bound on a duration is safe; a bound on a *count* inside a time window is not (it shrinks when the
+    machine stalls).
 R3. A "nothing happens" check may wait a short time; a late event is only missed, never a failure.
 R4. A shared logger is asserted through the events of the test itself (filter by the throwable or the message
     the test produced).

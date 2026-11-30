@@ -138,3 +138,64 @@ The revised shutdown order addresses the JobQueue race: shutdown already prevent
 Current cancellation callbacks do not require prior worker interruption. Copying keys avoids iterating a collection that a reentrant callback may modify; the existing nonblocking callback constraint remains. W10 observes cancellation while the held task has not seen interruption, then checks eventual interruption and cancelled outcome/zero size. Keep the original close test, W7/W8 and all existing assertions; do not rerun or weaken failures. Q-tester-3/Q-tester-4 remain resolved by atomic queued withdrawal/cancellation under the private monitor.
 
 No Maven, test run, load generation or source edits in this re-review. The two prepared T9 src/it changes and the T9/T11 20-run measurement commands remain pending executable verification/formatting after an explicit tester slot handoff; the next slot belongs to the Developer as instructed.
+
+## Loaded T9/T11 measurements — tester slot 2026-11-30
+
+Completed the authorized formatter and both 20-run measurements. No scenario failure occurred; no retry was performed. The Developer review-round sources remained unchanged throughout and still match both recorded source manifests at completion.
+
+Commands from repository root:
+
+```sh
+JAVA_HOME="$HOME/.sdkman/candidates/java/current" ./mvnw spotless:apply '-DspotlessFiles=.*src/it/.*\.java'
+python3 target/td20-tester/measure.py f9
+python3 target/td20-tester/measure.py f11
+```
+
+Spotless passed (0.766 s): 0 files changed, the 2 modified src/it files were already clean. The first sandboxed f9 invocation was blocked by `ps` permission before it started Maven or load workers; it is not a scenario run. Reissued outside the sandbox through approved escalation; all 20 scenario runs then passed. F11 also ran outside the sandbox. The preflight-only f9 directory contains no test-run claim.
+
+Each mode ran independent Maven invocations serially, each with `test-compile failsafe:integration-test failsafe:verify -Dit.test=CucumberIT` plus the exact tag/name filter stored in command.json. No overlapping Maven runs; each mode created 16 busy Python processes, checked their presence before and after every run, terminated and reaped all 16 in finally. After both modes completed, signal-0 checks confirmed all recorded worker PIDs no longer exist. No tester Maven process remains (both runners and their synchronous Maven children exited successfully); the slot is released.
+
+| Measurement | Outcome | Executed scenario XML time range | Artifacts |
+|---|---|---|---|
+| T9 fresh answer wait | 20/20 pass | 11.434–11.981 s | `target/td20-tester/f9-20261130-121845` |
+| T11 rejected queued acknowledgement | 20/20 pass | 4.958–5.422 s | `target/td20-tester/f11-20261130-122547` |
+
+All 40 archived Cucumber XML reports were rechecked: exactly the intended single executed scenario per invocation, no selected skip/failure/error/retry; nonselected filtered discovery entries are reported as skipped by Cucumber and do not count as executed cases. Each log has BUILD SUCCESS. Results are recorded in each mode's results.jsonl; run-NN.log, run-NN.xml, run-NN-summary.xml, command.json, sources.json, revision.txt and load-pids.json are retained. Summary: `target/td20-tester/loaded-measurements-summary.json`.
+
+T11 still checks `Queued: position 1` and a successful summary with no drain wait. F10 and all other wait values remain unchanged. The two src/it edits are the approved T9 elapsed-five-second binding/assertion and registered held first response. `git diff --check -- src/it` passed after all measurements.
+
+Code identity (the sources are uncommitted review-round code, so HEAD alone does not identify them):
+
+- HEAD: `9949ab3d79d97933ab091fd6d2df4681c506ae31`.
+
+- src/main manifest SHA256: `4a6d939d1ff4be54a49512849130eaebd27a2cf0fb820de07b5861285ff6d39f`. It is SHA256 of UTF-8 JSON mapping sorted src/main-relative paths to file SHA256, with sort_keys=True and compact separators. The manifest is `target/td20-tester/measurement-src-main.json`; hash in `measurement-src-main.sha256`. Both per-mode sources.json files match it.
+
+- `src/main/java/com/video2podcast/job/JobQueue.java`: `a99496900af7f4eb0b64fa21839ddbfe0c7bc6e2f189ced5f578e638ea7b76db`.
+
+- `src/main/java/com/video2podcast/bot/UrlMessageHandler.java`: `e2546d4862a5ed7612f8ab6f34f644d216c49750ba161d4968ed3cc79ae7568c`.
+
+- `src/it/java/com/video2podcast/functional/PipelineSetupSteps.java`: `fa29fd34afcf11dc4ed44f590a0363de2d68f917a436927a7252720523d735bb`.
+
+- `src/it/java/com/video2podcast/functional/MediaAssertionSteps.java`: `50004c3963503f1e04642c475af2ee926fd4bfc6f9d4670066ef5bdfbc89b7d1`.
+
+- `src/it/java/com/video2podcast/functional/PipelineAssertionSteps.java`: `5a3649d7cac61e9cbd9f5bbf63daa49f4dc33b3cc59a2c837bb00810333b42ab`.
+
+
+Repeat these measurements if review changes JobQueue, UrlMessageHandler, or the tester steps; any source changes require reassessing whether the recorded runs still cover final code. These are focused load measurements, not substitutes for the five final mutation runs, three unloaded full verifies, three loaded full verifies, or 50 loaded Ollama checks. No extra gate run is claimed here.
+
+Load removed; Maven slot released to orchestrator.
+
+
+## Re-review: Q-orchestrator-5 / process-runner timing bounds
+
+Read Q-orchestrator-5, the Architect's answer and Note-developer-4; revised audit.md F5/C2 and api.md R2; baseline.md's stopped final series and 50-run awake/load follow-up; the relevant existing DefaultProcessRunner tests and runner cleanup deadlines. APPROVED revised design; one approval appended below the latest reset.
+
+The old 20 s bound was only about 3.3 times the designed 1 s timeout + 5 s shared cleanup deadline. The approved 60 s bound is 10 times that designed worst case and remains below the new 120 s peer lifetime. Thus a runner waiting for natural peer completion still fails the test. The lingering lower bound >3 s, typed failure/original watchdog throwable, and tree-death assertions remain; no skipped/deleted/automatically retried test or lowered gate is authorized. Raising the peer as well as the bound preserves the distinction required by R2.
+
+All three extended-peer tests require finally cleanup; the watchdog needs a shell-written child pid file, and the interrupted-tree test also gets finally cleanup. Cleanup must tolerate startup failure and must not obscure the original failure. Under PIT a killed test JVM may not execute Java finally, so its peer's finite 120 s lifetime is a fallback, not proof of normal finally cleanup. Mutation results must confirm the hanging mutants are killed by PIT's timeout and the interval mutants still die; the longer peer does not authorize changing PIT timeouts or thresholds.
+
+The Developer's selected first approach for the polling-count test is 4 s with 8..20 calls, rather than treating a count as a safe duration lower bound. Any alternative lower bound of 1 is conditional on the mutation evidence described in F5; it is not an unconditional permission to discard the polling-frequency regression check.
+
+The 21.95 s cause remains unproven. Cold JVM/process startup is not excluded, nor is OS/process throttling; the subsequent 50 awake loaded passes (maximum 3.82 s) do not establish the historical cause. The first final series is explicitly stopped/invalid; repeat the required final-code series with sleep prevented. Keep the original failure evidence and do not count earlier passing portions as the replacement acceptance series.
+
+No Maven or load run and no src edit performed. F10 and T11 assertions remain unchanged. This review changes only comms; the orchestrator retains control of when the Developer may edit and who receives the Maven slot.
