@@ -508,7 +508,11 @@ public class PipelineSetupSteps {
 
   @Given("the Whisper mock's first attempt for {string} exceeds the answer timeout")
   public void firstSlow(String s) {
-    firstFailure(s, "answer timeout");
+    Answer a = Answer.json("{\"text\":\"Late\"}");
+    a.hold = w.hold();
+    w.chunkAnswers
+        .computeIfAbsent(s, k -> new java.util.concurrent.ConcurrentLinkedDeque<>())
+        .add(a);
   }
 
   @Given("^the Whisper mock returns JSON (.+) after (\\d+) milliseconds$")

@@ -483,7 +483,7 @@ public class MediaAssertionSteps {
       }
   }
 
-  @Then("{string} exists in the job directory despite total elapsed time exceeding 1 second")
+  @Then("{string} exists in the job directory despite total elapsed time exceeding 5 seconds")
   public void freshWait(String s) {
     w.transcriptionSettled();
     assertThat(w.job().resolve(s))
@@ -492,7 +492,7 @@ public class MediaAssertionSteps {
             w.whisper.baseUrl(), w.calls("sendMessage").stream().map(Event::text).toList())
         .isRegularFile();
     assertThat(System.nanoTime() - w.lastUpdateNanos)
-        .isGreaterThan(Duration.ofSeconds(1).toNanos());
+        .isGreaterThan(Duration.ofSeconds(5).toNanos());
   }
 
   @Then("{string} is readable and contains the text returned for both chunks")
