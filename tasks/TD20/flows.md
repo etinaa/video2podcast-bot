@@ -43,3 +43,38 @@ sequenceDiagram
   A-->>L: ERROR "Queued task failed" (another test's task)
   B->>B: hasSize(1) fails
 ```
+
+## Rejected queued acknowledgement (D26)
+
+```mermaid
+sequenceDiagram
+  participant H as UrlMessageHandler
+  participant Q as JobQueue
+  participant W as job-worker
+  participant T as Telegram
+  H->>Q: submit(runJob) , count 1
+  H->>T: sendMessage "Queued: position 1"
+  T-->>H: rejected
+  H->>Q: withdraw(future): count released at once
+  H->>H: statusId.completeExceptionally(e), return
+  alt worker has not started the task
+    Q->>Q: entry removed and future cancelled in one step; the worker's claim finds no entry and skips
+  else task running, waiting on statusId
+    W-->>W: statusId.get throws, runJob returns: no pipeline, no directory, no message
+  end
+  H->>Q: next link: submit, count is 1 again (not 2)
+```
+
+## Withdraw racing the worker (D26, one private lock)
+
+```mermaid
+sequenceDiagram
+  participant H as withdraw
+  participant L as lock
+  participant W as worker
+  H->>L: enter: entry present, not running
+  H->>H: remove, count--, cancel(false)
+  H->>L: leave
+  W->>L: claim: no entry: skip, complete nothing
+  Note over H,W: if the worker claimed first, withdraw sees running: only count--, no cancel
+```

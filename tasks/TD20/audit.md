@@ -85,6 +85,11 @@ B1 is not even fragile: say so. Then fix the rest of B (B3-B5) on the same terms
   Low risk; do it if the baseline shows it.
 - **F0** (all of the above): no test is skipped, deleted, or retried; PIT/JaCoCo gates unchanged.
 
+- **F12** (D26, production defect found by the baseline, T11 flake) `JobQueue.withdraw` and the
+  `UrlMessageHandler` catch as in `api.md`, tests W1-W5. Files: `src/main/.../job/JobQueue.java`,
+  `bot/UrlMessageHandler.java`, `src/test`. Update the Javadoc of `size()`. Do not change `DeferredJobRunner`.
+  The Developer waits for the approvals of Developer, Tester and orchestrator before touching these two files.
+
 ### Tester (`src/it`)
 
 - **F9** T9 "Each attempt receives a fresh answer wait": WHISPER_TIMEOUT PT1S against 700 ms answers
@@ -94,6 +99,7 @@ B1 is not even fragile: say so. Then fix the rest of B (B3-B5) on the same terms
 - **F10** `FailureModeSteps` deadline checks (`HEALTH_TIMEOUT + 1500 ms`): the 1500 ms is the scenario's own
   tolerance ("plus 1 second and a 500 millisecond test scheduling tolerance"). Same order: measure
   first; widen in the feature only if it fails under load.
+- **F11'** (Tester) the T11 scenario "Stop before media work when Telegram rejects the queued acknowledgement": no change to its steps; 20 runs under load after F12.
 - **F11** check, no change expected: `PipelineWorld.WAIT` 30 s and `TranscriptWorld.WAIT` 15 s are hang
   guards (fine); `BoundedDownloadSteps` `<20 s`, `DeferredSupport` 1 s registration check (compares two
   `Instant.now()` calls taken together, no wait), `DeliveryConcurrencySupport.remainsAbsent` (a

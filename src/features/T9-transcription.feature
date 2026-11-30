@@ -208,12 +208,12 @@ Feature: Transcribe a video link into a plain-text transcript
   @R4 @R5
   Scenario: Each attempt receives a fresh answer wait
     Given WireMock serves an ffmpeg-generated 650 second m4a recording at "http://videos.example/video"
-    And WHISPER_TIMEOUT is "PT1S"
+    And WHISPER_TIMEOUT is "PT5S"
     And the Whisper mock's first attempt for "chunk-000.wav" exceeds the answer timeout
-    And the Whisper mock returns JSON {"text":"First","language":"english"} after 700 milliseconds
-    And the Whisper mock returns for "chunk-001.wav" JSON {"text":"Last","language":"english"} after 700 milliseconds
+    And the Whisper mock returns JSON {"text":"First","language":"english"} after 500 milliseconds
+    And the Whisper mock returns for "chunk-001.wav" JSON {"text":"Last","language":"english"} after 500 milliseconds
     When the user sends "http://videos.example/video" in a private chat
-    Then "transcript.txt" exists in the job directory despite total elapsed time exceeding 1 second
+    Then "transcript.txt" exists in the job directory despite total elapsed time exceeding 5 seconds
     And the Whisper mock receives chunk attempts in order "chunk-000.wav, chunk-000.wav, chunk-001.wav"
 
   @R6

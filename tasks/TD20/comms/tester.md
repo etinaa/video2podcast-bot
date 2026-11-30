@@ -22,3 +22,86 @@ Reviewed Q-orchestrator-1 and its answer, revised api.md T5/R2 and audit.md F1-F
 APPROVED revised design. T5/F1 now require the partial-body peer to remain open until client closure (60 s cap), with the accepted socket closed in finally and the client-return assertion below 15 s. Therefore waiting for the former 2.5 s server close cannot satisfy the test. F2 likewise requires a held peer or 60 s delay beyond its 15 s bound, with nonblocking teardown. R2 now explicitly preserves this distinction when raising any bound. C2 accounts for F4's held latches and F5's 60 s/30 s children, whose natural completion remains beyond the new 20 s bound; F6/F7 use held/delayed late attempts, and the EgressProxy 5 s guard remains below its 10 s peer close.
 
 Implementation review must check that timing assertions measure client return before finally releases the peer, and that cleanup closes the accepted socket and releases worker resources even on assertion failure. The revised design supplies the required contracts; no open design question remains. Previous acceptance caveats and the H1-H3 diagnosis requirement remain. No Maven was run and no test or production source was changed.
+
+## Step 2 preparation — Maven slot pending
+
+Prepared `target/td20-tester/measure.py` and `target/td20-tester/f10-measure.patch`; neither has been executed/applied. The runner's Python syntax was parsed only. No Maven, load generation, Java compilation, or tests were started. No src/it file or wait was edited.
+
+After the orchestrator explicitly hands over the slot (after the Developer's diagnosis), planned commands from repository root:
+
+```sh
+python3 target/td20-tester/measure.py f9
+patch -p1 < target/td20-tester/f10-measure.patch
+python3 target/td20-tester/measure.py f10
+patch -R -p1 < target/td20-tester/f10-measure.patch
+```
+
+F9 runs 20 sequential, independent Maven invocations of the existing scenario, stopping on the first failure with no retry. Each invocation is exactly:
+
+```sh
+JAVA_HOME="$HOME/.sdkman/candidates/java/current" ./mvnw test-compile failsafe:integration-test failsafe:verify -Dit.test=CucumberIT '-Dcucumber.filter.tags=@T9' '-Dcucumber.filter.name=^Each attempt receives a fresh answer wait$'
+```
+
+F10 selects the three feature definitions containing the existing deadline assertions: startup, stalled-health outline (two examples), and stalled shared worker; four executed cases and five timing samples. Same Maven goals and IT selector, tags `@T16`, name filter:
+
+```text
+Finish startup checks when both servers accept connections without answering|Treat a stalled health response as unavailable rather than a processing timeout|A stalled check releases the shared worker at its deadline
+```
+
+The temporary F10 patch only wraps existing elapsed-value expressions with logging that returns the exact same long value. Assertions, origins, timeouts, waits, and scenario text stay unchanged. It records elapsed_ns, timeout_ns, lateness_ns (= elapsed - configured timeout), bound_ns, and over_bound_ns (= elapsed - existing bound), before the assertion. No source patch is applied until the slot handoff; remove it after measurement. It is diagnostic instrumentation, not a proposed permanent test change. If source drift makes the patch fail, regenerate against the current file rather than overwrite another agent's changes.
+
+Each runner mode owns 16 busy Python child processes and terminates/reaps only those processes in finally. Before starting and between Maven invocations it rejects existing Maven/Surefire/PIT processes. The orchestrator/developer must release their own load workers before handing over, so there are exactly 16. It preserves timestamped per-run logs, fresh Cucumber XML and Failsafe summary, code revision, source hashes, argv, worker PIDs and results. It rejects wrong case counts, missing/stale reports, failures, skips/retries, source changes or lost load workers. Focused selection is measurement only; it does not replace final full-suite or mutation gates. On a failing measurement, preserve the original failure/log and assess it before any subsequent command; never continue the loop to obtain a pass.
+
+F10 will report the largest observed lateness and the excess over the unchanged 1.5 s tolerance. A feature-number change is requested through the orchestrator/Analyst only if the original assertion fails under load. No src/it wait changes before such evidence. The later complete gate runs and formatter remain pending, subject to the exclusive Maven slot.
+
+## Source diagnosis: loaded T11 rejected-acknowledgement flake
+
+Conclusion: a production queue-accounting race, exposed by the test's immediate resubmission. A real user can receive an inflated position after an earlier queued acknowledgement was rejected. Do not add a queue-drain wait to the scenario or relax `Queued: position 1`.
+
+Evidence read: baseline.md run 2 (592 s, 1 IT failure at PipelineAssertionSteps.java:630); T11-summary-flow.feature:225-234; UrlMessageHandler.java:89-102,119-121; JobQueue.java:48-55,62-63,66-84; TelegramBot.consume and BotUpdateHandler.handleMessage; PipelineWorld.java:199-208; PipelineSetupSteps.rejectAck/accept; PipelineAssertionSteps.ackAttempt/noServices/noDirectory/noAckRetry/next; UrlMessageHandlerTest's failed-queued-message tests. This is source diagnosis consistent with the observed failure, not a new executed reproduction.
+
+Concrete permitted ordering (otherwise empty queue):
+
+1. The first synchronous update calls `queue.submit`; its future enters JobQueue.open before the worker runs. The worker may already be waiting for statusId, or may not have started.
+2. Telegram rejects the queued send. UrlMessageHandler completes **statusId** exceptionally and returns immediately. It neither removes nor cancels the submission's **queue future**. These are distinct futures.
+3. The scenario's interim checks inspect recorded requests and filesystem state; none waits for the worker. PipelineWorld.send has already returned through the real synchronous TelegramBot.consume path. The next step changes the Telegram rejection policy, then sends the second update.
+4. Before the worker gets CPU to consume the exceptional statusId and finish the first task, the second handler adds its queue future. JobQueue.open contains both futures; queue.size() returns 2. The handler sends the real text `Queued: position 2`.
+5. Only later does the first task return from runJob's ExecutionException catch and reach JobQueue.run.finally, which removes its future. Nothing corrects the second submission's already-sent position.
+
+The assertion selects the new acknowledgement using lastUpdateNanos (updated for the second submission) and waits for its successful responseIds entry. It is not accidentally reading the rejected first acknowledgement. The HTTP mock records the outbound text; it does not invent position 2. Single-threaded Telegram update consumption does not prevent this ordering, because queue cleanup occurs on the separate job worker. CPU load widens that scheduling window.
+
+User impact is not restricted to this tiny empty-queue window. If a legitimate long-running job occupies the worker, a rejected submission queued behind it remains counted until the worker eventually reaches it. Subsequent users can see inflated positions throughout that interval. Logically abandoned submissions need a synchronous, idempotent withdrawal/count-release path at acknowledgement failure, without waiting for unrelated legitimate jobs, while retaining no-media/no-directory/no-extra-message guarantees. The Developer/Architect should select the queue contract rather than a Tester change masking the issue.
+
+Existing unit tests do not guard this: `aFailedQueuedMessageStopsTheJobWithoutRunningItOrSayingAnything` waits for queue.size()==0; `theNextJobStillRunsAfterAFailedQueuedMessage` explicitly waits for queue.size()==0 before submitting the next link and never asserts that next acknowledgement's position.
+
+Proposed deterministic Developer regression: hold one legitimate worker task on a latch; reject a subsequent link's queued acknowledgement and let its handler return; switch the gateway to success and immediately handle another link while the first worker is still held. The next accepted position must be 2 (held legitimate job + accepted new job), not 3 (including the rejected one). Assert the rejected job never runs the pipeline, release the latch in finally and preserve all existing success/failure assertions. This forces the stale-count condition without sleeps, scheduler assumptions, or new Gherkin. Separately retain the original T11 scenario expecting position 1 and run it under load after the fix.
+
+Escalated as Q-tester-2 to Developer and orchestrator. No Maven, load workers, tests or source edits were run/made. F9/F10 artifacts remain prepared, unapplied and unexecuted; the Developer retains the Maven slot.
+
+## Measurement runner repair and extension review in progress
+
+Read the orchestrator's baseline F9/F10 results: F9 failed on the first loaded attempt (700 ms successful response exceeded the PT1S budget), so the authorized numbers-only Analyst change is justified. F10 has four passing cases/five samples, maximum observed lateness 87 ms against the unchanged 1500 ms allowance; no F10 assertion, timeout or feature-number change is justified.
+
+Fixed `target/td20-tester/measure.py` report validation. Cucumber includes excluded scenarios as skipped XML testcase entries. The runner now selects cases by the intended scenario names, requires exactly one executed F9 case or four executed F10 cases, rejects a skipped/failing/error/retried selected case, and rejects any executed scenario outside the requested selection. Only skipped nonselected discovery entries are ignored; this does not skip or relax a selected test. Fourteen synthetic XML parser checks passed (both modes: valid filtered report plus rejection of selected skip/failure/error/flakyFailure/rerunError and unexpected execution). No Maven or load process was started. This corrects the preparation note's former assumption that every XML testcase was selected. Original failed-run logs remain evidence, not retries.
+
+Reviewed D26, api.md withdrawal/W1-W5, audit.md F12 and flows.md, together with Q-orchestrator-2. The once-only count release addresses the diagnosed stale position both before worker claim and while it is waiting for statusId. Running withdrawal must leave the future pending, avoid interruption, and retain shutdown tracking; a queued withdrawal cancels/skips. Q-orchestrator-2 is part of the required design: worker claim versus queued cancellation is atomic; close still cancels a withdrawn running future. Keep the membership/lifecycle tracking needed by close separate from whether a submission still contributes to size. W1-W5 cover queued/running/idempotent/foreign/completed/shutdown behavior and both handler shapes; implementation/tests must also respect the claim/close interleavings specified in Q-orchestrator-2. The rejected handler withdraws before completing statusId exceptionally, with no finish callback, no pipeline and no additional Telegram message. T11 position-1 assertion stays unchanged, without a drain wait.
+
+Read the current T9 feature diff: only PT1S→PT5S, the two 700→500 ms answers, and elapsed 1→5 seconds changed. No scenario, meaning, text payload or ordered-attempt assertion was removed. The first attempt still must be held/delayed beyond PT5S when the Tester adapts its fixture; the current generic 2 s delay cannot be kept for this scenario. Approval awaits the Analyst's completion signal as requested by the orchestrator.
+
+Analyst status is now DONE; rechecked the feature diff and `git diff --stat -- src/features`: only T9's four agreed numeric lines changed. No F10 changes. Before appending approval I raised Q-tester-3 on the Developer's mechanism in A: Q-orchestrator-2: state WITHDRAWN can become visible before future.cancel(false), so a worker skipping that entry must not complete the future first. This is a completion-versus-cancellation race beyond the atomic worker-claim decision; the contract requires the queued future to be cancelled. Approval pending that answer, not the Analyst.
+
+## Final ownership-rule re-review (11:18 revision)
+
+Read final api.md, flows.md, D26, W6/W7, answers to Q-tester-3 and Q-orchestrator-2, and re-read the Analyst-completed T9 diff. The winner-only completion rule and deterministic split-step W6 resolve the originally identified completion/cancellation race. W7 correctly retains shutdown cancellation of a withdrawn running task. Approval not yet appended: Q-tester-4 identifies the remaining pending-withdrawal tracking/close ordering. The prescribed losing-worker removal can remove an unfinished, pending future before its withdrawal cancellation, leaving close unable to find it. The close variant of W6 should prove cancellation after worker skip and before finishWithdrawal, including graceful shutdown. No Maven, source edits or test relaxation.
+
+## Re-review: one-private-lock withdrawal design (A: Q-orchestrator-3)
+
+Read rewritten api.md (mechanism, callback rule, full contract, W1-W9), flows.md, D26, audit.md F12, and A: Q-orchestrator-3. Reconfirmed Analyst status DONE and T9 feature diff: only PT5S, two 500 ms answers and elapsed >5 seconds; attempt order and all scenarios stay. F10 remains unchanged on the recorded measurements.
+
+Q-tester-3 RESOLVED: worker claim and queued withdrawal share the private monitor. Withdrawal removes/releases/cancels under that monitor; a worker that finds no entry skips without completing the future. There is no interval in which a worker can observe a removed queued entry whose future still awaits withdrawal cancellation. W1/W6 assert cancellation immediately and after the marker proves worker skip.
+
+Q-tester-4 RESOLVED: the queued withdrawal/cancellation gap is removed instead of being represented as a pending state. A withdrawn running task remains in open but no longer counts, so close still finds it. Both graceful and abandon shutdown sweep outstanding entries. W7/W8 cover withdrawn-running cancellation, graceful shutdown and forced shutdown without claim/finish test-only methods.
+
+The callback constraint is explicit: cancel dependents run under a reentrant monitor, cannot block waiting on queue-dependent threads, and worker completion runs outside it. Checked current DeferredJobRunner's cancellation callback (sets passRunning=false) and UrlMessageHandler's asynchronous completion registration; withdrawal occurs before that registration. W9 guards reentrant size()/submit callback behavior. Task bodies, I/O and termination waits stay outside the monitor. Implementation must honor the full W1-W9 contract in api.md; F12's W1-W5 reference does not remove the additional required tests.
+
+APPROVED revised design. No open design question remains. Preserve T11's immediate next-submission position-1 assertion without a drain wait. Later tester work remains the authorized T9 fixture/assertion adaptation and loaded repetitions, coordinated through the orchestrator; acceptance/gate evidence is not implied by this approval. No Maven, load generation, production/test source edit or gate change was performed in this re-review.

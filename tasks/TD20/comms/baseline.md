@@ -17,3 +17,11 @@ Consequences if so: F1 (holding the socket open) would not fix it, D25 is wrong,
 Checked by bytecode (spring-web 7.0.10): the TimeoutHandler runs completeOnTimeout(read timeout) and then, if the response already arrived, calls body().close(). So the body IS bounded by the read timeout; audit.md section A "Not a cause" and the Javadoc of callWithin are wrong on this point. The two-timer race as the cause of this failure is still an inference until a run shows the cause chain.
 
 Full `verify` under load, run 1 finished (599 s): the Ollama test is the only failure (1 of 1234 unit tests); 689 IT with 0 failures, 593/593 scenarios. T9 "Each attempt receives a fresh answer wait" passed in this one run.
+
+Full `verify` under load, run 2 finished (592 s): 1234 unit tests pass (Ollama test included); 689 IT with 1 failure: scenario "Stop before media work when Telegram rejects the queued acknowledgement" (T11, 0.967 s): `expected: "Queued: position 1" but was: "Queued: position 2"` at PipelineAssertionSteps.java:630, step T11-summary-flow.feature:234. Likely the second submission arrived before the rejected one had left the queue; whether that is a test race or a product race is not established. T9 "fresh answer wait" passed again. Log: scratchpad td20/base-verify-load-2.log lines 11198-11216.
+
+## Measurements F9, F10 (orchestrator, worktree at ed4eff0, 16 busy processes, tester's measure.py)
+
+- F9: the T9 scenario failed in run 1 of the planned 20 (the script stops at the first failure): "Whisper did not answer in time" for both attempts of chunk-000, i.e. the 700 ms answer missed the 1 s timeout in a cold JVM; then the job had failed and the step waited 30 s for the transcript. It had passed in both loaded full verify runs.
+- F10: 5 samples, bound 1.5 s over the timeout; lateness 12, 12, 87, 37, 15 ms. Maximum 87 ms, 1.41 s under the bound. All 4 cases passed (one run). No change needed for F10.
+- measure.py rejects the F10 run and would reject a passing F9 run because the report lists the 594-597 filtered scenarios as skipped; the samples above are taken from the log. The check needs fixing before it is used again.

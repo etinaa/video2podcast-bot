@@ -480,13 +480,14 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Acceptance:
     - The test that failed PIT's baseline is identified (repeated `./mvnw verify -Pmutation -Dno-it` and repeated unit runs) and fixed, or shown to be caused by parallel runs.
     - `aStallAfterTheHeadersAndPartialBodyTimesOut` passes 50 times in a row under CPU load: the cause is found and the client or the test is fixed, so that a timeout firing late still classifies as TIMEOUT or the stub holds the socket open until the client gives up.
+    - (added by the owner, 2026-11-30) A submission whose queued message Telegram rejected stops counting toward the queue position at once, also while a long job runs ahead of it; the T11 scenario "Stop before media work when Telegram rejects the queued acknowledgement" keeps its assertion.
     - Time-based waits in functional tests that fail under CPU load are made independent of machine speed, or the cause is recorded in `docs/decisions.md`.
     - CPU load means 16 busy processes (one per core). Maven runs do not overlap.
     - On the final code, in a row: five mutation runs and three full `./mvnw verify` runs pass without load, and three full `./mvnw verify` runs pass under the load.
     - No test is skipped, deleted or rerun automatically, and no gate (JaCoCo, PIT) is lowered.
   - Verify: the runs above, recorded in `tasks/TD20/evidence.md`.
   - Depends on: TD2, TD6, T19
-  - Files: `src/test`, `src/it` (Tester), `pom.xml` if needed, `summary/OllamaLlmClient.java` if the cause is in the client, `docs/decisions.md`, `src/features` (Analyst, numbers only, if needed)
+  - Files: `src/test`, `src/it` (Tester), `pom.xml` if needed, `summary/OllamaLlmClient.java` if the cause is in the client, `job/JobQueue.java`, `bot/UrlMessageHandler.java`, `docs/decisions.md`, `src/features` (Analyst, numbers only, if needed)
 
 - [x] **TD21 [debt]: Idle timeout for half-closed proxy tunnels** (S)
   - Why: TD14 dev review round 1 (reviewer-claude, suggestion). After the client half-closes, `EgressProxy` waits for the upstream with no bound, so an idle upstream (keep-alive, a stalled CDN) holds the tunnel and one of the 64 connection slots until the yt-dlp run ends; many such tunnels in one run could turn later requests into 503.
