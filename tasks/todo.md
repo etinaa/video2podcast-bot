@@ -472,7 +472,7 @@ Work that is not scheduled in a phase. Technical debt carries the `[debt]` mark.
   - Depends on: T4, T6
   - Files: `access/AccessService.java`, `bot` (reply), config, `SPEC.md`, tests
 
-- [~] **TD20 [debt]: Find and fix flaky tests** (S)
+- [x] **TD20 [debt]: Find and fix flaky tests** (S)
   - Why: in TD13 the first mutation run stopped on "1 tests did not pass without mutation" (PIT did not name the test; `JobQueueTest` printed a "boom" stack trace). In T19 the T9 scenario "Each attempt receives a fresh answer wait" timed out once while two Maven runs overlapped, and passed alone.
     In TD16 the full `./mvnw verify` failed once on `OllamaLlmClientTest.aStallAfterTheHeadersAndPartialBodyTimesOut` (expected TIMEOUT, got OTHER after 2.54 s: the 500 ms read timeout did not fire before the stub server closed the socket at 2.5 s); it passed 8 runs alone and the next full verify.
     The same Ollama test failed again in a TD17 unit run.

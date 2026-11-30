@@ -90,3 +90,16 @@ Make the peers longer and the bounds proportionally wider, keeping "bound below 
 ## Proven / guess
 PROVEN: the call is bounded at about 6 s by the code it controls; the unbounded steps are only OS calls; the other 15 tests ran at normal speed; this test took 21.95 s measured by nanoTime inside `run`; the 20 s bound is far below the peer's 60 s end but only 3.3x the designed worst case.
 GUESS: that the 20 s were a machine stall (throttling or a frozen process) and not a stalled `start()`/`descendants()`/`kill` call; that no product change is needed; that 60 s with a 120 s peer is enough for the loaded series. To turn the guess into a fact the loaded series must be repeated under `caffeinate` (as you plan); a failing repeat would need timestamps of `start()`, `killTree()` and the joins, which I can add temporarily in a diagnostic copy, not in the product.
+
+# Revised F5 done (DefaultProcessRunnerTest only; src/main unchanged: `git diff -- src/main` empty), all under `caffeinate -ims`
+Changes: `timeoutKillsTheWholeTree`, `lingeringPipeHolderReturnsWithinTheCleanupBudget`, `aWatchdogFailureKillsTheProcessAndIsThrown`: peers `sleep 120`, upper bound 60 s, lower bound `> 3 s` kept; the watchdog test writes a pid file (`sleep 120 & echo $! > pid; wait`). Each of the three kills its child in a `finally` via `killOrphan`, which is now null-safe (missing or empty pid file = nothing to kill); in `timeoutKillsTheWholeTree` the tree-death assertion (50 x 100 ms poll) runs INSIDE the try, before the finally kill, so cleanup cannot hide a leak. `interruptKills...` already had a finally that destroys shell and child (peer 60 s, unchanged). `aSlowProcessIsWatchedAboutEveryQuarterSecondAndStillTimesOut`: timeout 4 s, `calls` between 8 and 20 (about 16 expected).
+1. Mutation run `caffeinate -ims ./mvnw verify -Dno-it -Pmutation`: BUILD SUCCESS, 1508 of 1639 killed (92%), 9:15 min. The 20 surviving mutants of DefaultProcessRunner are exactly the same 20 (line + description) as in the baseline report of the orchestrator's worktree at ed4eff0 (scratchpad td20-base): no new survivor, none gone, so the interval mutants stay killed with timeout 4 s / (8, 20); I keep that form (the lower bound of 1 is not needed).
+2. Each bound still catches its bug (copy of the tree in scratchpad `red2/`, main edited there only, one test each, all FAILED on the bound):
+   - runner waits for the child after the timeout instead of killing it -> `timeoutKillsTheWholeTree:109` fails ("less than 60 s");
+   - CLEANUP_BUDGET 5 s -> 200 s (joins wait for the orphan pipe holder) -> `lingeringPipeHolderReturnsWithinTheCleanupBudget:136` fails;
+   - a watchdog stop waits for the child instead of killing it -> `aWatchdogFailureKillsTheProcessAndIsThrown:300` fails.
+   No `sleep 120` left over afterwards (pgrep 0).
+3. `./mvnw spotless:check` (whole repo): BUILD SUCCESS.
+4. `caffeinate -ims ./mvnw verify -Dno-it`: 1251 unit tests, 0 failures, 0 skipped, JaCoCo met, PMD/SpotBugs clean, BUILD SUCCESS.
+5. `DefaultProcessRunnerTest` (16 tests) x 20 under 16 `yes` processes (confirmed 16 at start, 0 after), caffeinate, one Maven run at a time: 20 pass, 0 fail.
+Slot released. No yes process, no leftover `sleep 120`.
