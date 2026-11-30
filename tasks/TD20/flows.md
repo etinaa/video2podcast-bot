@@ -78,3 +78,17 @@ sequenceDiagram
   W->>L: claim: no entry: skip, complete nothing
   Note over H,W: if the worker claimed first, withdraw sees running: only count--, no cancel
 ```
+
+## close(): cancel before interrupt (D26)
+
+```mermaid
+sequenceDiagram
+  participant C as close()
+  participant L as lock
+  participant R as running task
+  C->>C: shutdown(), awaitTermination times out
+  C->>L: cancel all futures in open, clear, count 0 (dependents run here, task not yet interrupted)
+  C->>R: shutdownNow(): interrupt
+  R-->>R: ends with InterruptedException; finally: no entry, complete() is a no-op on the cancelled future
+```
+Before: `shutdownNow()` first, so a fast task could end and complete its future with the interrupt's exception before the cancel.

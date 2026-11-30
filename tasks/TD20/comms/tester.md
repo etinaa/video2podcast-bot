@@ -105,3 +105,36 @@ Q-tester-4 RESOLVED: the queued withdrawal/cancellation gap is removed instead o
 The callback constraint is explicit: cancel dependents run under a reentrant monitor, cannot block waiting on queue-dependent threads, and worker completion runs outside it. Checked current DeferredJobRunner's cancellation callback (sets passRunning=false) and UrlMessageHandler's asynchronous completion registration; withdrawal occurs before that registration. W9 guards reentrant size()/submit callback behavior. Task bodies, I/O and termination waits stay outside the monitor. Implementation must honor the full W1-W9 contract in api.md; F12's W1-W5 reference does not remove the additional required tests.
 
 APPROVED revised design. No open design question remains. Preserve T11's immediate next-submission position-1 assertion without a drain wait. Later tester work remains the authorized T9 fixture/assertion adaptation and loaded repetitions, coordinated through the orchestrator; acceptance/gate evidence is not implied by this approval. No Maven, load generation, production/test source edit or gate change was performed in this re-review.
+
+## Step 2 implementation after design commit — ready, no Maven slot
+
+Changed only two src/it files:
+- MediaAssertionSteps.freshWait: bind the approved `exceeding 5 seconds` feature text and assert elapsed >5 seconds; transcript persistence and settled-transcription assertions remain.
+- PipelineSetupSteps.firstSlow: enqueue an Answer with the existing registered Hold, rather than the shared `answer timeout` response's 2 s delay. This step is used only by the T9 fresh-wait scenario. Hold blocks the first request up to its existing 60 s cap, well beyond PT5S, and PipelineWorld.close releases registered holds before server teardown on either pass or failure. The retry and next chunk still use the feature's 500 ms answers; no other scenario's timeout fixture changes.
+
+F10, T11 steps, PipelineWorld/TranscriptWorld wait constants, and all other waits are unchanged. No production/unit-test/feature/build files or Git index were edited by Tester. The original measured failure is recorded in baseline.md; the new fixture and feature binding still need executable verification.
+
+Prepared final-code loaded measurements in `target/td20-tester/measure.py`:
+
+```sh
+python3 target/td20-tester/measure.py f9
+python3 target/td20-tester/measure.py f11
+```
+
+Each mode runs its one existing scenario 20 times sequentially under exactly 16 runner-owned busy processes, stops on any failure with no retry, archives reports/logs/argv/revision/source hashes/PIDs, and rejects wrong selection, selected skips, reruns, source changes or load-worker loss. `f11` selects `@T11` plus the exact name `Stop before media work when Telegram rejects the queued acknowledgement`; its expected queued position remains 1 and there is no drain wait. F9 keeps its exact T9 scenario filter. The existing F10 diagnostic mode is not requested for another run and its temporary patch stays unapplied.
+
+On each iteration the Maven command is the same focused `test-compile failsafe:integration-test failsafe:verify -Dit.test=CucumberIT`, with that mode's tags/name filter. These repetitions are not full-build/gate acceptance. They must run on the final code after the Developer's queue/timeout edits and formatting are complete, with no overlapping Maven run and no additional load processes left by another role. Any later code change invalidates their claim to be final-code evidence.
+
+Verification performed now: `git diff --check -- src/it` passed; diff confirms only the two intended src/it files changed; FailureModeSteps and PipelineAssertionSteps unchanged. Runner parser passed 21 synthetic checks across F9/F10/F11 (valid filtered report accepted; selected skip/failure/error/flakyFailure/rerunError and unexpected execution rejected). No Maven, formatter, Java compiler, scenario run, or load process was launched. Spotless and runtime/load measurements remain pending the orchestrator's slot handoff. Implementation prepared, not declared tested/DONE.
+
+## Re-review: Q-orchestrator-4, cancel before interrupt
+
+Read baseline.md's named PIT coverage-baseline failures, Q-orchestrator-4 and the Architect's answer, revised api.md close ordering/W10, flows.md close sequence, D26, and audit.md B0/B2. APPROVED revised design; approval appended below the latest reset.
+
+The loaded hunt identifies real failing tests: Ollama's partial-body stall in four failed runs (alone in three), and JobQueueTest.closeStopsATaskThatNeverFinishesWhenInterrupted in run 2. This reproduces the unnamed PIT-baseline failure class with a named test; exact attribution of the historical TD13 failure remains very likely rather than proven. The logger candidate was not observed, and its boom output is not evidence of this failure. Final-code mutation/full-build gates remain required; the hunt is diagnostic evidence, not their replacement.
+
+The revised shutdown order addresses the JobQueue race: shutdown already prevents new executor acceptance; under the private monitor cancel outstanding futures from a copy, release/clear entries and reset the count, then leave the monitor and call shutdownNow. Thus interruption-induced task failure cannot win completion of a future still present in the sweep. The finishing worker tolerates a missing entry and cannot overwrite a cancelled future. A queued worker finds no entry and does not run or complete the task. Rejected submissions racing shutdown must undo their registration only if still counted; the null-safe release rule remains important after a sweep.
+
+Current cancellation callbacks do not require prior worker interruption. Copying keys avoids iterating a collection that a reentrant callback may modify; the existing nonblocking callback constraint remains. W10 observes cancellation while the held task has not seen interruption, then checks eventual interruption and cancelled outcome/zero size. Keep the original close test, W7/W8 and all existing assertions; do not rerun or weaken failures. Q-tester-3/Q-tester-4 remain resolved by atomic queued withdrawal/cancellation under the private monitor.
+
+No Maven, test run, load generation or source edits in this re-review. The two prepared T9 src/it changes and the T9/T11 20-run measurement commands remain pending executable verification/formatting after an explicit tester slot handoff; the next slot belongs to the Developer as instructed.

@@ -33,13 +33,14 @@ Ranked. PIT runs the unit tests in 4 parallel minions (`<threads>4`), so it adds
 
 | # | Candidate | Why |
 |---|---|---|
+| B0 | `JobQueueTest.closeStopsATaskThatNeverFinishesWhenInterrupted` and the other `close*` tests | **Seen** in the PIT hunt (run 2, 16 busy processes): `abandonUnfinished` interrupted before it cancelled, so a fast task ended and completed its future with the interrupt's exception, not as cancelled. A real race in `JobQueue`, fixed by D26 (cancel first, then `shutdownNow`; test W10). Not the TD13 message ("1 tests did not pass without mutation" came from B2 in runs 7, 8, 12). |
 | B1 | `JobQueueTest.aRuntimeFailureIsLoggedOnceAsAnErrorWithTheOriginalThrowable` | It attaches an appender to the `JobQueue` logger and asserts exactly one ERROR event. Other tests in the same JVM (`JobQueueTest.close*`, `DeferredJobRunnerTest`, `UrlMessageHandlerTest`) interrupt a stuck task with `close()`; the worker then throws `IllegalStateException` and `JobQueue.run` logs "Queued task failed" **asynchronously**, so the event can land in this test's appender. Order and timing differ in PIT, so it fails there and not in Surefire. It also fits "JobQueueTest printed a boom stack trace". |
-| B2 | `OllamaLlmClientTest.aStallAfterTheHeadersAndPartialBodyTimesOut` | Section A (confirmed flaky under load; PIT's parallel minions are load). |
+| B2 | `OllamaLlmClientTest.aStallAfterTheHeadersAndPartialBodyTimesOut` | Section A. **Seen** in all four failed hunt runs and alone in three of them, with PIT's "1 tests did not pass without mutation": very likely the TD13 failure (the test exists since TD12), not provable because the TD13 log did not name the test. The PIT acceptance rests on the 5 mutation runs after the fix, not on this attribution. |
 | B3 | `EgressProxyTest.anUpstreamThatKeepsAnsweringAfterAClientHalfCloseIsNotCut` (100 ms gaps vs 300 ms idle), `aSlowTunnelDoesNotTimeOutAfterTheHead` (300 ms head timeout) | 3x margins. |
 | B4 | `DefaultProcessRunnerTest` (`lingeringPipeHolder...`: 3 s < took < 9 s with a 5 s cleanup budget; others `<10 s`, `<12 s`) | Process start and tree kill under load. |
 | B5 | `TranscriptionAssembledTest.theRetryAndTheNextChunkEachGetAFreshAnswerBudget` | 700 ms answers against a 1 s timeout. |
 
-The baseline did not reproduce the PIT failure in 5 runs, so B1 is only a candidate. Forcing a foreign
+The baseline did not reproduce the PIT failure in 5 runs, so B1 is only a candidate (the hunt did not see the logger failure). Forcing a foreign
 ERROR event shows that the test is fragile; it does **not** show that this test was the one that failed PIT's
 baseline in TD13. Nobody may report the PIT acceptance as met by it. To find the real one the orchestrator
 runs PIT's coverage baseline many times with a tiny `targetClasses`, under load, with verbose output (plan);

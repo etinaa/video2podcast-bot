@@ -25,3 +25,10 @@ Full `verify` under load, run 2 finished (592 s): 1234 unit tests pass (Ollama t
 - F9: the T9 scenario failed in run 1 of the planned 20 (the script stops at the first failure): "Whisper did not answer in time" for both attempts of chunk-000, i.e. the 700 ms answer missed the 1 s timeout in a cold JVM; then the job had failed and the step waited 30 s for the transcript. It had passed in both loaded full verify runs.
 - F10: 5 samples, bound 1.5 s over the timeout; lateness 12, 12, 87, 37, 15 ms. Maximum 87 ms, 1.41 s under the bound. All 4 cases passed (one run). No change needed for F10.
 - measure.py rejects the F10 run and would reject a passing F9 run because the report lists the 594-597 filtered scenarios as skipped; the samples above are taken from the log. The check needs fixing before it is used again.
+
+## PIT coverage baseline hunt (orchestrator, worktree at ed4eff0, targetClasses = StderrClassifier, 16 busy processes)
+
+21 completed runs of the planned 25 (then stopped to free the slot; the 10 runs without load were not made): 17 pass, 4 fail (runs 2, 7, 8, 12).
+- `OllamaLlmClientTest.aStallAfterTheHeadersAndPartialBodyTimesOut` is in all four; in 7, 8 and 12 it is the only one, with PIT's "1 tests did not pass without mutation", the TD13 message. The test exists since c5e0e3a (TD12, 2026-11-24), before TD13's failed run. The TD13 log did not name its test, so that this was the one is very likely but cannot be proven.
+- `JobQueueTest.closeStopsATaskThatNeverFinishesWhenInterrupted` also failed in run 2: `stuck` was completed with IllegalStateException(InterruptedException), not cancelled. Cause by the code: `abandonUnfinished` interrupts (`shutdownNow`) before it cancels, so a fast task ends and completes its future with the interrupt's exception first. Breaks JobQueue's contract ("cancelled if the queue is stopped before the task could finish"); candidate B1 (logger) was not seen.
+- "boom" in JobQueueTest output is printed in every run by a test that throws an Error on purpose; it is not a symptom.

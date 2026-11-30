@@ -60,8 +60,8 @@ updates. It is **never** held across `task.run()`, `awaitTermination` or any I/O
 | `withdraw`, not running | `e` present and not running: remove, count--, **`future.cancel(false)`**, true | |
 | `withdraw`, running | `e.running` and `e.counted`: `counted = false`, count--, true (no cancel, no interrupt) | |
 | `withdraw`, anything else | no entry, or a running one already released: false | |
-| `close()` / abandon | after `shutdownNow`: cancel every future still in `open`, clear it, count = 0 | |
-| `close()` graceful | after `awaitTermination` succeeded: the same sweep (finds nothing today, kept so nothing can stay pending) | |
+| `close()` / abandon (the wait ran out, or the closer was interrupted) | **first** cancel every future in `open` (a copy is taken, the dependents may call back), clear `open`, count = 0 | **then** `worker.shutdownNow()`. Cancel before interrupt: the running task's future is cancelled while the task has not yet been interrupted, so the task's own end (an exception from the interrupt) cannot complete it first |
+| `close()` graceful | `shutdown()`, `awaitTermination` succeeded: the same sweep (finds nothing today, kept so nothing can stay pending) | |
 
 Why this removes the earlier races: a not-started submission is withdrawn **and cancelled in one step**, so
 there is no state "withdrawn but still pending" for the worker to skip or for `close` to miss (Q-tester-3,
@@ -69,6 +69,17 @@ Q-tester-4); the worker only completes a future whose entry it found at the clai
 withdrawn one; a task cannot pass the claim and then run with a cancelled future, because withdraw and claim
 exclude each other (Q-orchestrator-2, 1). A withdrawn **running** entry stays in `open` (not counted), so
 `close` still cancels its future (Q-orchestrator-2, 2). No test-only methods are needed.
+
+**Close order (Q-orchestrator-4).** Checked: (1) no dependent relies on the worker being interrupted first:
+`DeferredJobRunner` sets a flag, `UrlMessageHandler`'s `whenCompleteAsync` hands over to another thread and its
+`finish` does not look at the worker thread; the cancel is a plain future completion. (2) The running
+worker's `finally` tolerates the missing entry: `release(open.remove(result))` is a no-op for `null`
+(`release` checks for it) and `result.complete`/`completeExceptionally` on a cancelled future is a no-op, so
+the future stays cancelled whatever the task throws after the interrupt. (3) A task that is queued when
+`close` sweeps finds no entry at its claim and completes nothing; `shutdownNow` also drops it from the
+executor. (4) A `submit` racing `close` is refused by the executor (it was shut down first) and undoes its
+entry. The running task keeps running for the moment between the sweep and `shutdownNow` (the same
+microseconds as before, its future is already cancelled).
 
 **Callbacks under the lock.** `cancel(false)` in `withdraw` and in the close sweep runs the dependents of the
 future on the calling thread, under the lock. This is safe in this codebase and is the rule for new code:
@@ -134,6 +145,13 @@ Answers to the questions of the orchestrator:
 - W8 close: (a) graceful `close()` after a withdrawal: nothing pending, `size()` 0, a later `withdraw` is
   false; (b) abandon `close()` (short `shutdownWait`, held first task) after `withdraw(second)`: all futures
   cancelled, `size()` 0.
+- W10 cancel before interrupt (Q-orchestrator-4; deterministic, no sleeps): a running task blocked on a
+  latch that sets `interruptedSeen` when it is interrupted, a dependent on its future (`whenComplete`) that
+  reads `interruptedSeen` when it fires. Abandon `close()` (short `shutdownWait`): the dependent saw
+  `interruptedSeen == false` (the cancel ran first), the future `isCancelled()` and never completed with an
+  `IllegalStateException`, the task is interrupted afterwards (wait on the latch/flag with the usual 10 s
+  bound), `size()` is 0. The existing `closeStopsATaskThatNeverFinishesWhenInterrupted` must now pass every
+  time (it failed in PIT run 2 of the baseline hunt for this reason).
 - W9 callbacks under the lock: a `whenComplete` on the withdrawn future that calls `queue.size()` and
   `queue.submit(...)` runs without a deadlock, and sees the released count.
 - The existing tests that wait for `size()==0` stay; they must still pass.

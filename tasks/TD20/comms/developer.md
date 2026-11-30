@@ -25,3 +25,9 @@ Nothing to reopen. Slot released: no Maven, no `yes` process left (pgrep -x yes 
 - F7 WhisperClientTest answerTimeout and probe delay 60 s (interruptIsRestored left: it interrupts at once); OllamaProbeTest 60 s; EgressProxyTest: slow tunnel head timeout 2 s, sleep 2.5 s; half-close "keeps answering" idle 1 s, gaps 100 ms, 20 chunks.
 - F8 UrlMessageHandlerTest: waits until the sender is inside send (`blocked`), then sleeps 1 s.
 Not touched: JobQueue.java, UrlMessageHandler.java (waiting for the Q-tester-2 contract). No new red-first run was possible for F3; the red check (old hasSize(1) fails with the foreign event) needs a Maven run.
+
+# F12 implemented (no Maven; JobQueue and OllamaLlmClient compile with plain javac, tests not compiled)
+- JobQueue: one private lock; `open` Map<future, Entry{running,counted}> + `counted`; `withdraw` (not running: remove+release+cancel(false) in one step; running: release only); worker claim under the lock (no entry = return, complete nothing); `finally` removes+releases under the lock, completes outside; `close()` sweeps after graceful termination and after shutdownNow (copy, release, clear, cancel). `size()` = counted. Javadoc updated.
+- UrlMessageHandler: `queue.withdraw(future)` before `statusId.completeExceptionally(e)` in the queued-send catch.
+- Tests: JobQueueTest W1 (not started), W2 (running), W3 (finished/foreign/closed), W7+W8b (abandon close with withdrawn running task), W8a (graceful close), W9 (dependent calls size/submit); UrlMessageHandlerTest W4 (held worker, position 2 not 3), W5 (idle queue, position 1). W6 is covered by W1 (`isCancelled()` right after withdraw).
+Ready to run: `./mvnw spotless:apply` then `./mvnw test` (unit only). Waiting for the slot. Expected first-run risks: formatting (spotless), PMD on the new nested class/field, W4 `containsExactly` on gateway.calls, WireMock `server.stop()` with the 60 s delays (F2/F6/F7).
