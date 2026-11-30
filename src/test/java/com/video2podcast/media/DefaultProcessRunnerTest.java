@@ -98,19 +98,24 @@ class DefaultProcessRunnerTest {
   void timeoutKillsTheWholeTree() throws Exception {
     Path pidFile = dir.resolve("child.pid");
     long start = System.nanoTime();
+    try {
+      assertThatThrownBy(() ->
+              runner.run(
+                  sh("sleep 120 & echo $! > '" + pidFile + "'; wait"), Duration.ofSeconds(1)))
+          .isInstanceOfSatisfying(
+              JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.TIMEOUT));
 
-    assertThatThrownBy(() ->
-            runner.run(sh("sleep 60 & echo $! > '" + pidFile + "'; wait"), Duration.ofSeconds(1)))
-        .isInstanceOfSatisfying(
-            JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.TIMEOUT));
-
-    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
-    long childPid = Long.parseLong(Files.readString(pidFile).trim());
-    Optional<ProcessHandle> child = ProcessHandle.of(childPid);
-    for (int i = 0; i < 50 && child.isPresent() && child.get().isAlive(); i++) {
-      Thread.sleep(100);
+      // Ten times the runner's own worst case (1 s timeout + 5 s cleanup), below the child's end.
+      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(60));
+      long childPid = Long.parseLong(Files.readString(pidFile).trim());
+      Optional<ProcessHandle> child = ProcessHandle.of(childPid);
+      for (int i = 0; i < 50 && child.isPresent() && child.get().isAlive(); i++) {
+        Thread.sleep(100);
+      }
+      assertThat(child.map(ProcessHandle::isAlive).orElse(false)).isFalse();
+    } finally {
+      killOrphan(pidFile);
     }
-    assertThat(child.map(ProcessHandle::isAlive).orElse(false)).isFalse();
   }
 
   @Test
@@ -121,22 +126,25 @@ class DefaultProcessRunnerTest {
     try {
       result =
           runner.run(
-              sh("echo hello; sleep 60 & echo $! > '" + pidFile + "'; exit 0"),
+              sh("echo hello; sleep 120 & echo $! > '" + pidFile + "'; exit 0"),
               Duration.ofSeconds(30));
     } finally {
       killOrphan(pidFile);
     }
 
     Duration took = Duration.ofNanos(System.nanoTime() - start);
-    assertThat(took).isGreaterThan(Duration.ofSeconds(3)).isLessThan(Duration.ofSeconds(20));
+    assertThat(took).isGreaterThan(Duration.ofSeconds(3)).isLessThan(Duration.ofSeconds(60));
     assertThat(result.exitCode()).isZero();
     assertThat(result.stdout()).isEqualTo("hello\n");
   }
 
+  /** Kills the child a test left behind; a missing or half-written pid file is nothing to kill. */
   private static void killOrphan(Path pidFile) throws IOException {
     if (Files.exists(pidFile)) {
-      long pid = Long.parseLong(Files.readString(pidFile).trim());
-      ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+      String text = Files.readString(pidFile).trim();
+      if (!text.isEmpty()) {
+        ProcessHandle.of(Long.parseLong(text)).ifPresent(ProcessHandle::destroyForcibly);
+      }
     }
   }
 
@@ -274,21 +282,25 @@ class DefaultProcessRunnerTest {
   }
 
   @Test
-  void aWatchdogFailureKillsTheProcessAndIsThrown() {
+  void aWatchdogFailureKillsTheProcessAndIsThrown() throws Exception {
+    Path pidFile = dir.resolve("watched.pid");
     long start = System.nanoTime();
     JobFailure stop = JobFailure.tooLarge(org.springframework.util.unit.DataSize.ofMegabytes(1));
     java.util.concurrent.atomic.AtomicInteger calls =
         new java.util.concurrent.atomic.AtomicInteger();
+    try {
+      assertThatThrownBy(() ->
+              runner.run(
+                  sh("sleep 120 & echo $! > '" + pidFile + "'; wait"),
+                  Duration.ofSeconds(60),
+                  () -> calls.incrementAndGet() >= 2 ? stop : null))
+          .isSameAs(stop);
 
-    assertThatThrownBy(() ->
-            runner.run(
-                sh("sleep 30"),
-                Duration.ofSeconds(60),
-                () -> calls.incrementAndGet() >= 2 ? stop : null))
-        .isSameAs(stop);
-
-    assertThat(calls).hasValue(2);
-    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
+      assertThat(calls).hasValue(2);
+      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(60));
+    } finally {
+      killOrphan(pidFile);
+    }
   }
 
   @Test
@@ -329,7 +341,7 @@ class DefaultProcessRunnerTest {
     assertThatThrownBy(() ->
             runner.run(
                 sh("sleep 30"),
-                Duration.ofSeconds(1),
+                Duration.ofSeconds(4),
                 () -> {
                   calls.incrementAndGet();
                   return null;
@@ -337,6 +349,6 @@ class DefaultProcessRunnerTest {
         .isInstanceOfSatisfying(
             JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.TIMEOUT));
 
-    assertThat(calls.get()).isBetween(2, 5);
+    assertThat(calls.get()).isBetween(8, 20);
   }
 }
