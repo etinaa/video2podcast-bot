@@ -94,7 +94,7 @@ class TranscriptionAssembledTest {
   void twoDelayedAnswersEndInFailedAfterExactlyTwoAttempts() throws IOException {
     Path c0 = chunk("chunk-000.wav", 10);
     Path c1 = chunk("chunk-001.wav", 10);
-    answer("chunk-000.wav", "late", 1500);
+    answer("chunk-000.wav", "late", 60_000);
 
     assertThatThrownBy(() -> run(client(Duration.ofMillis(300)), List.of(c0, c1)))
         .isInstanceOfSatisfying(
@@ -120,7 +120,10 @@ class TranscriptionAssembledTest {
             .withRequestBody(containing("filename=\"chunk-000.wav\""))
             .willSetStateTo("retry")
             .willReturn(
-                aResponse().withStatus(200).withBody("{\"text\":\"late\"}").withFixedDelay(2500)));
+                aResponse()
+                    .withStatus(200)
+                    .withBody("{\"text\":\"late\"}")
+                    .withFixedDelay(60_000)));
     server.stubFor(
         post(urlEqualTo("/inference"))
             .inScenario("c0")
@@ -130,9 +133,9 @@ class TranscriptionAssembledTest {
                 aResponse()
                     .withStatus(200)
                     .withBody("{\"text\":\"First\",\"language\":\"english\"}")
-                    .withFixedDelay(700)));
-    answer("chunk-001.wav", "Last", 700);
-    Duration timeout = Duration.ofSeconds(1);
+                    .withFixedDelay(300)));
+    answer("chunk-001.wav", "Last", 300);
+    Duration timeout = Duration.ofSeconds(3);
 
     long start = System.nanoTime();
     Path transcript = run(client(timeout), List.of(c0, c1));
@@ -140,7 +143,7 @@ class TranscriptionAssembledTest {
 
     assertThat(Files.readString(transcript)).isEqualTo("First Last\n");
     assertThat(received()).containsExactly("chunk-000.wav", "chunk-000.wav", "chunk-001.wav");
-    assertThat(elapsed).isGreaterThan(timeout.plusMillis(1400));
+    assertThat(elapsed).isGreaterThan(timeout.plusMillis(600));
     assertThat(progress).containsExactly("1/2", "2/2");
   }
 

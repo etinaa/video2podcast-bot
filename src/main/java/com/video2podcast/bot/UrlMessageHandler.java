@@ -98,6 +98,7 @@ public class UrlMessageHandler {
       if (LOG.isWarnEnabled()) {
         LOG.warn("Could not send the queued message to chat {}", sender.chatId(), e);
       }
+      queue.withdraw(future);
       statusId.completeExceptionally(e);
       return;
     }

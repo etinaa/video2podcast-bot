@@ -1,9 +1,11 @@
 package com.video2podcast.job;
 
 import java.time.Duration;
-import java.util.Set;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -23,7 +25,23 @@ public class JobQueue implements AutoCloseable {
 
   private final ExecutorService worker =
       Executors.newSingleThreadExecutor(task -> new Thread(task, "job-worker"));
-  private final Set<CompletableFuture<Void>> open = ConcurrentHashMap.newKeySet();
+
+  /**
+   * Guards {@link #open} and {@link #counted}; held for a few field updates, never across a task.
+   */
+  private final Object lock = new Object();
+
+  /** Every submission without a final outcome yet. */
+  private final Map<CompletableFuture<Void>, Entry> open = new HashMap<>();
+
+  private int counted;
+
+  /** A submission's bookkeeping; guarded by {@link #lock}. */
+  private static final class Entry {
+    boolean running;
+    boolean counted = true;
+  }
+
   private final Duration shutdownWait;
 
   public JobQueue() {
@@ -45,25 +63,78 @@ public class JobQueue implements AutoCloseable {
    */
   public CompletableFuture<Void> submit(Runnable task) {
     CompletableFuture<Void> result = new CompletableFuture<>();
-    open.add(result);
+    synchronized (lock) {
+      open.put(result, new Entry());
+      counted++;
+    }
     try {
       worker.execute(() -> run(task, result));
     } catch (RejectedExecutionException e) {
-      open.remove(result);
+      synchronized (lock) {
+        release(open.remove(result));
+      }
       throw e;
     }
     return result;
   }
 
   /**
-   * How many tasks are waiting or running, which is also the position a new task would get. A task
-   * stops counting before the queue completes its future.
+   * Releases the position of a submission nobody will wait for, such as a link whose "Queued"
+   * message Telegram rejected. A task that has not started is removed and its future cancelled in
+   * one step, so it never runs. A task that is running is neither cancelled nor interrupted: it
+   * only stops counting in {@link #size()} and ends by itself. Dependents of the cancelled future
+   * run under this queue's lock (it is reentrant): they must not block or wait for another thread
+   * that needs the queue.
+   *
+   * @return true if this call released the submission; false if it was finished, cancelled by
+   *     {@link #close()}, withdrawn before, or not submitted here
+   */
+  public boolean withdraw(CompletableFuture<Void> submission) {
+    synchronized (lock) {
+      Entry entry = open.get(submission);
+      if (entry == null) {
+        return false;
+      }
+      if (entry.running) {
+        boolean released = entry.counted;
+        release(entry);
+        return released;
+      }
+      open.remove(submission);
+      release(entry);
+      submission.cancel(false);
+      return true;
+    }
+  }
+
+  /**
+   * How many submissions will still do work, which is also the position a new task would get. A
+   * withdrawn task and a finished one no longer count, and a task stops counting before the queue
+   * completes its future.
    */
   public int size() {
-    return open.size();
+    synchronized (lock) {
+      return counted;
+    }
+  }
+
+  /** Must be called under {@link #lock}. */
+  private void release(Entry entry) {
+    if (entry != null && entry.counted) {
+      entry.counted = false;
+      counted--;
+    }
   }
 
   private void run(Runnable task, CompletableFuture<Void> result) {
+    synchronized (lock) {
+      Entry entry = open.get(result);
+      if (entry == null) {
+        // Withdrawn or cancelled by close(): that party already ended the future, complete nothing.
+        return;
+      }
+      entry.running = true;
+    }
     Throwable failure = new IllegalStateException("Queued task ended abnormally");
     try {
       if (!result.isDone()) {
@@ -74,8 +145,10 @@ public class JobQueue implements AutoCloseable {
       LOG.error("Queued task failed", e);
       failure = e;
     } finally {
-      // Leave the open set first, so size() is already correct when the future's waiters run.
-      open.remove(result);
+      // Leave the open map first, so size() is already correct when the future's waiters run.
+      synchronized (lock) {
+        release(open.remove(result));
+      }
       // An Error skips both branches above and keeps the "abnormal" failure; the future must still
       // complete so nobody waits forever.
       if (failure == null) {
@@ -94,6 +167,8 @@ public class JobQueue implements AutoCloseable {
       if (!worker.awaitTermination(shutdownWait.toMillis(), TimeUnit.MILLISECONDS)) {
         LOG.warn("Job queue did not finish within {}, stopping it", shutdownWait);
         abandonUnfinished();
+      } else {
+        cancelUnfinished();
       }
     } catch (InterruptedException e) {
       abandonUnfinished();
@@ -106,10 +181,20 @@ public class JobQueue implements AutoCloseable {
    * that waits for a result hangs, and they stop counting toward {@link #size()}.
    */
   private void abandonUnfinished() {
+    // Cancel first: once the worker is interrupted a fast task could end and complete its future
+    // with the interrupt's exception before the cancel, and the future must read "stopped".
+    cancelUnfinished();
     worker.shutdownNow();
-    open.forEach(result -> {
-      result.cancel(false);
-      open.remove(result);
-    });
+  }
+
+  /** Cancels every future that still has no outcome, a withdrawn running one included. */
+  private void cancelUnfinished() {
+    synchronized (lock) {
+      // Copy first: a dependent of a cancelled future may call back into this queue.
+      List<CompletableFuture<Void>> unfinished = new ArrayList<>(open.keySet());
+      open.values().forEach(this::release);
+      open.clear();
+      unfinished.forEach(result -> result.cancel(false));
+    }
   }
 }

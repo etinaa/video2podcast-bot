@@ -61,6 +61,7 @@ class UrlMessageHandlerTest {
     volatile long editDelayMillis;
     volatile String rejectedText;
     volatile CountDownLatch blockSend;
+    volatile boolean blocked;
 
     @Override
     public int sendMessage(long chatId, String html, List<InlineButton> buttons) {
@@ -92,6 +93,7 @@ class UrlMessageHandlerTest {
     private void awaitBlock() {
       CountDownLatch latch = blockSend;
       if (latch != null) {
+        blocked = true;
         try {
           latch.await(10, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
@@ -259,6 +261,7 @@ class UrlMessageHandlerTest {
     assertThat(appender.list)
         .filteredOn(e -> e.getLevel() == Level.WARN)
         .extracting(ILoggingEvent::getFormattedMessage)
+        .filteredOn(m -> m.startsWith("Job " + request.getValue().jobId() + " "))
         .containsExactly(
             "Job "
                 + request.getValue().jobId()
@@ -385,6 +388,55 @@ class UrlMessageHandlerTest {
   }
 
   @Test
+  void aRejectedQueuedMessageBehindARunningJobDoesNotInflateTheNextPosition() throws Exception {
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    doAnswer(
+            call -> {
+              started.countDown();
+              release.await(30, TimeUnit.SECONDS);
+              return null;
+            })
+        .doNothing()
+        .when(pipeline)
+        .run(any(), any());
+    try {
+      handler.handle(SENDER, URL);
+      assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+      gateway.rejectedText = "Queued: position 2";
+
+      handler.handle(SENDER, URL);
+
+      assertThat(queue.size()).isEqualTo(1);
+      gateway.rejectedText = null;
+      handler.handle(SENDER, URL);
+      assertThat(gateway.calls)
+          .containsExactly("send Queued: position 1", "send Queued: position 2");
+      assertThat(gateway.calls).doesNotContain("send " + FAILED);
+    } finally {
+      release.countDown();
+    }
+    await(() -> gateway.edits.size() == 2);
+    verify(pipeline, org.mockito.Mockito.times(2)).run(any(), any());
+  }
+
+  @Test
+  void aRejectedQueuedMessageOnAnIdleQueueLeavesTheNextPositionAtOne() throws Exception {
+    gateway.rejectedText = "Queued: position 1";
+    handler.handle(SENDER, URL);
+    gateway.rejectedText = null;
+
+    handler.handle(SENDER, URL);
+
+    assertThat(gateway.calls).contains("send Queued: position 1");
+    assertThat(gateway.sent)
+        .extracting(RecordingGateway.Sent::html)
+        .containsExactly("Queued: position 1");
+    await(() -> gateway.edits.size() == 1);
+    verify(pipeline).run(any(), any());
+  }
+
+  @Test
   void theNextJobStillRunsAfterAFailedQueuedMessage() throws Exception {
     gateway.failSends = true;
     handler.handle(SENDER, URL);
@@ -485,7 +537,8 @@ class UrlMessageHandlerTest {
     CountDownLatch slowSend = new CountDownLatch(1);
     gateway.blockSend = slowSend;
     Thread sender = Thread.ofVirtual().start(() -> impatient.handle(SENDER, URL));
-    Thread.sleep(300);
+    await(() -> gateway.blocked);
+    Thread.sleep(1000); // 20x the status wait; a longer sleep cannot fail the test
     gateway.blockSend = null;
     slowSend.countDown();
     sender.join(10_000);

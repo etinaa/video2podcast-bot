@@ -65,7 +65,7 @@ class OllamaProbeTest {
 
   @Test
   void reportsNoAnswerInTime() {
-    server.stubFor(get(urlEqualTo("/api/version")).willReturn(aResponse().withFixedDelay(1500)));
+    server.stubFor(get(urlEqualTo("/api/version")).willReturn(aResponse().withFixedDelay(60_000)));
 
     assertThat(new OllamaProbe(server.baseUrl()).probe(Duration.ofMillis(200)))
         .isEqualTo(ProbeResult.down("no answer in time"));

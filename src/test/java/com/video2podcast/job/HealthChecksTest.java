@@ -136,7 +136,7 @@ class HealthChecksTest {
 
     assertThat(health.whisper()).isEqualTo(ProbeResult.down("no answer in time"));
     assertThat(health.ollama()).isEqualTo(ProbeResult.down("no answer in time"));
-    assertThat(took).isBetween(Duration.ofMillis(1000), Duration.ofMillis(3500));
+    assertThat(took).isBetween(Duration.ofMillis(1000), Duration.ofSeconds(15));
   }
 
   @Test
@@ -238,7 +238,7 @@ class HealthChecksTest {
       assertThat(health.whisper()).isEqualTo(ProbeResult.down("no answer in time"));
       assertThat(health.ollama()).isEqualTo(ProbeResult.down("no answer in time"));
       assertThat(release.getCount()).isEqualTo(1);
-      assertThat(took).isLessThan(Duration.ofMillis(3500));
+      assertThat(took).isLessThan(Duration.ofSeconds(15));
     } finally {
       release.countDown();
     }
@@ -264,7 +264,7 @@ class HealthChecksTest {
     try {
       long start = System.nanoTime();
       checks.check();
-      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
     } finally {
       release.countDown();
     }

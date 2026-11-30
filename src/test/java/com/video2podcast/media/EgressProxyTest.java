@@ -794,14 +794,14 @@ class EgressProxyTest {
   void aSlowTunnelDoesNotTimeOutAfterTheHead() throws Exception {
     try (EgressProxy quick =
         new EgressProxy(
-            this::answer, this::toUpstream, Duration.ofSeconds(1), Duration.ofMillis(300), 4)) {
+            this::answer, this::toUpstream, Duration.ofSeconds(1), Duration.ofSeconds(2), 4)) {
       quick.start();
       EgressProxy.Lease quickLease = quick.open();
       try (Socket socket = new Socket(LOOPBACK, quick.port())) {
         socket.setSoTimeout(5000);
         send(socket, connectHead("public.test:443", auth(quickLease)) + "\r\n\r\n");
         assertThat(status(readHead(socket.getInputStream()))).startsWith("HTTP/1.1 200");
-        Thread.sleep(700);
+        Thread.sleep(2500);
         send(socket, "ping");
         assertThat(new String(socket.getInputStream().readNBytes(4), StandardCharsets.ISO_8859_1))
             .isEqualTo("ping");
@@ -855,14 +855,14 @@ class EgressProxyTest {
 
   @Test
   void anUpstreamThatKeepsAnsweringAfterAClientHalfCloseIsNotCut() throws Exception {
-    Duration idle = Duration.ofMillis(300);
-    int chunks = 9;
+    Duration idle = Duration.ofSeconds(1);
+    int chunks = 20;
     upstreamHandler =
         socket -> {
           try (socket) {
             socket.getInputStream().read();
             for (int i = 0; i < chunks; i++) {
-              Thread.sleep(idle.toMillis() / 3);
+              Thread.sleep(idle.toMillis() / 10);
               socket.getOutputStream().write('x');
               socket.getOutputStream().flush();
             }

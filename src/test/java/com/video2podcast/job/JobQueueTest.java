@@ -18,6 +18,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
@@ -203,6 +204,15 @@ class JobQueueTest {
     appender.start();
     logger.addAppender(appender);
     try {
+      try (JobQueue other = new JobQueue(Duration.ofMillis(200))) {
+        // Another queue's failure lands in the same logger, as a stray task of another test would.
+        CompletableFuture<Void> foreign =
+            other.submit(() -> {
+              throw new IllegalStateException("foreign");
+            });
+        assertThatThrownBy(() -> foreign.get(5, TimeUnit.SECONDS))
+            .isInstanceOf(ExecutionException.class);
+      }
       IllegalStateException thrown = new IllegalStateException("boom");
       CompletableFuture<Void> failing =
           queue.submit(() -> {
@@ -212,11 +222,14 @@ class JobQueueTest {
           .isInstanceOf(ExecutionException.class);
 
       List<ILoggingEvent> errors =
-          appender.list.stream().filter(event -> event.getLevel() == Level.ERROR).toList();
+          appender.list.stream()
+              .filter(event -> event.getLevel() == Level.ERROR)
+              .filter(event ->
+                  event.getThrowableProxy() instanceof ThrowableProxy proxy
+                      && proxy.getThrowable() == thrown)
+              .toList();
       assertThat(errors).hasSize(1);
       assertThat(errors.get(0).getFormattedMessage()).isEqualTo("Queued task failed");
-      assertThat(((ThrowableProxy) errors.get(0).getThrowableProxy()).getThrowable())
-          .isSameAs(thrown);
     } finally {
       logger.detachAppender(appender);
       appender.stop();
@@ -325,6 +338,195 @@ class JobQueueTest {
     assertThat(Thread.interrupted()).isTrue();
     assertThat(stuck).isCancelled();
     assertThat(queue.size()).isZero();
+  }
+
+  @Test
+  void anAbandoningCloseCancelsTheRunningTaskBeforeInterruptingIt() throws Exception {
+    JobQueue closing = new JobQueue(Duration.ofMillis(50));
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch interrupted = new CountDownLatch(1);
+    AtomicBoolean interruptedSeen = new AtomicBoolean();
+    CompletableFuture<Void> running =
+        closing.submit(() -> {
+          started.countDown();
+          try {
+            new CountDownLatch(1).await();
+          } catch (InterruptedException e) {
+            interruptedSeen.set(true);
+            interrupted.countDown();
+          }
+        });
+    AtomicReference<Boolean> seenWhenFired = new AtomicReference<>();
+    running.whenComplete((result, error) -> seenWhenFired.set(interruptedSeen.get()));
+    await(started);
+
+    closing.close();
+
+    assertThat(seenWhenFired.get()).isFalse();
+    assertThat(running).isCancelled();
+    assertThat(interrupted.await(10, TimeUnit.SECONDS)).isTrue();
+    assertThat(running).isCancelled();
+    assertThat(closing.size()).isZero();
+  }
+
+  /** Holds the worker in a first task until {@code release} is counted down. */
+  private CompletableFuture<Void> hold(CountDownLatch started, CountDownLatch release) {
+    return queue.submit(() -> {
+      started.countDown();
+      await(release);
+    });
+  }
+
+  @Test
+  void aWithdrawnQueuedTaskStopsCountingIsCancelledAndNeverRuns() throws Exception {
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicInteger ran = new AtomicInteger();
+    hold(started, release);
+    await(started);
+    CompletableFuture<Void> second = queue.submit(ran::incrementAndGet);
+
+    assertThat(queue.withdraw(second)).isTrue();
+
+    assertThat(queue.size()).isEqualTo(1);
+    assertThat(second).isCancelled();
+    assertThat(queue.withdraw(second)).isFalse();
+    assertThat(queue.size()).isEqualTo(1);
+    release.countDown();
+    queue.submit(() -> {}).get(10, TimeUnit.SECONDS);
+    assertThat(ran).hasValue(0);
+    assertThat(second).isCancelled();
+    assertThat(queue.size()).isZero();
+  }
+
+  @Test
+  void aWithdrawnRunningTaskStopsCountingButIsNotCancelledOrInterrupted() throws Exception {
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicReference<Boolean> interrupted = new AtomicReference<>();
+    CompletableFuture<Void> running =
+        queue.submit(() -> {
+          started.countDown();
+          await(release);
+          interrupted.set(Thread.currentThread().isInterrupted());
+        });
+    await(started);
+
+    assertThat(queue.withdraw(running)).isTrue();
+
+    assertThat(queue.size()).isZero();
+    assertThat(running).isNotDone();
+    assertThat(queue.withdraw(running)).isFalse();
+    CompletableFuture<Void> next = queue.submit(() -> {});
+    assertThat(queue.size()).isEqualTo(1);
+    release.countDown();
+    running.get(10, TimeUnit.SECONDS);
+    next.get(10, TimeUnit.SECONDS);
+    assertThat(interrupted.get()).isFalse();
+    assertThat(running).isNotCancelled();
+    assertThat(queue.size()).isZero();
+  }
+
+  @Test
+  void withdrawingAFinishedAClosedOrAForeignSubmissionChangesNothing() throws Exception {
+    CompletableFuture<Void> done = queue.submit(() -> {});
+    done.get(10, TimeUnit.SECONDS);
+    CompletableFuture<Void> foreign = new CompletableFuture<>();
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    CompletableFuture<Void> held = hold(started, release);
+    await(started);
+
+    assertThat(queue.withdraw(done)).isFalse();
+    assertThat(queue.withdraw(foreign)).isFalse();
+    assertThat(foreign).isNotDone();
+    assertThat(queue.size()).isEqualTo(1);
+    release.countDown();
+    held.get(10, TimeUnit.SECONDS);
+    queue.close();
+    assertThat(queue.withdraw(done)).isFalse();
+    assertThat(queue.size()).isZero();
+  }
+
+  @Test
+  void aWithdrawnRunningTaskIsCancelledByAnAbandoningClose() throws Exception {
+    JobQueue closing = new JobQueue(Duration.ofMillis(50));
+    CountDownLatch started = new CountDownLatch(1);
+    CompletableFuture<Void> running =
+        closing.submit(() -> {
+          started.countDown();
+          sleep(60_000);
+        });
+    await(started);
+    CompletableFuture<Void> waiting = closing.submit(() -> {});
+    closing.withdraw(running);
+    closing.withdraw(waiting);
+
+    closing.close();
+
+    assertThat(running).isCancelled();
+    assertThat(waiting).isCancelled();
+    assertThat(closing.size()).isZero();
+    assertThat(closing.withdraw(running)).isFalse();
+  }
+
+  @Test
+  void anAbandoningCloseForgetsAQueuedSubmissionThatWasNeverWithdrawn() throws Exception {
+    JobQueue closing = new JobQueue(Duration.ofMillis(50));
+    CountDownLatch started = new CountDownLatch(1);
+    closing.submit(() -> {
+      started.countDown();
+      sleep(60_000);
+    });
+    await(started);
+    CompletableFuture<Void> queued = closing.submit(() -> {});
+
+    closing.close();
+
+    assertThat(queued).isCancelled();
+    assertThat(closing.withdraw(queued)).isFalse();
+    assertThat(closing.size()).isZero();
+  }
+
+  @Test
+  void aGracefulCloseAfterAWithdrawalLeavesNothingPending() throws Exception {
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    CompletableFuture<Void> first = hold(started, release);
+    await(started);
+    CompletableFuture<Void> second = queue.submit(() -> {});
+    queue.withdraw(second);
+    release.countDown();
+    // The worker is idle when close() runs: the fixture's short shutdown wait cannot run out.
+    first.get(10, TimeUnit.SECONDS);
+
+    queue.close();
+
+    assertThat(first).isCompleted();
+    assertThat(second).isCancelled();
+    assertThat(queue.size()).isZero();
+    assertThat(queue.withdraw(second)).isFalse();
+  }
+
+  @Test
+  void aDependentOfAWithdrawnFutureMayAskTheQueueWithoutDeadlock() throws Exception {
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    hold(started, release);
+    await(started);
+    CompletableFuture<Void> second = queue.submit(() -> {});
+    AtomicInteger sizeSeen = new AtomicInteger(-1);
+    AtomicReference<CompletableFuture<Void>> resubmitted = new AtomicReference<>();
+    second.whenComplete((result, error) -> {
+      sizeSeen.set(queue.size());
+      resubmitted.set(queue.submit(() -> {}));
+    });
+
+    assertThat(queue.withdraw(second)).isTrue();
+
+    assertThat(sizeSeen).hasValue(1);
+    release.countDown();
+    resubmitted.get().get(10, TimeUnit.SECONDS);
   }
 
   private static String slow(String value) {

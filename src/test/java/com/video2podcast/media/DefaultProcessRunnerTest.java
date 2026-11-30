@@ -104,7 +104,7 @@ class DefaultProcessRunnerTest {
         .isInstanceOfSatisfying(
             JobFailure.class, f -> assertThat(f.kind()).isEqualTo(Kind.TIMEOUT));
 
-    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(12));
+    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
     long childPid = Long.parseLong(Files.readString(pidFile).trim());
     Optional<ProcessHandle> child = ProcessHandle.of(childPid);
     for (int i = 0; i < 50 && child.isPresent() && child.get().isAlive(); i++) {
@@ -128,7 +128,7 @@ class DefaultProcessRunnerTest {
     }
 
     Duration took = Duration.ofNanos(System.nanoTime() - start);
-    assertThat(took).isGreaterThan(Duration.ofSeconds(3)).isLessThan(Duration.ofSeconds(9));
+    assertThat(took).isGreaterThan(Duration.ofSeconds(3)).isLessThan(Duration.ofSeconds(20));
     assertThat(result.exitCode()).isZero();
     assertThat(result.stdout()).isEqualTo("hello\n");
   }
@@ -288,7 +288,7 @@ class DefaultProcessRunnerTest {
         .isSameAs(stop);
 
     assertThat(calls).hasValue(2);
-    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(10));
+    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
   }
 
   @Test

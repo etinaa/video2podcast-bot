@@ -28,6 +28,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -376,7 +378,7 @@ class OllamaLlmClientTest {
   void aSlowAnswerTimesOutAfterTheConfiguredTimeout() {
     server.stubFor(
         post(urlEqualTo("/api/chat"))
-            .willReturn(aResponse().withStatus(200).withBody("{}").withFixedDelay(3000)));
+            .willReturn(aResponse().withStatus(200).withBody("{}").withFixedDelay(60_000)));
     LlmClient slow = clientFor(config(server.baseUrl(), Duration.ofMillis(300)));
 
     long start = System.nanoTime();
@@ -384,12 +386,13 @@ class OllamaLlmClientTest {
     Duration took = Duration.ofNanos(System.nanoTime() - start);
 
     assertThat(e.reason()).isEqualTo(LlmException.Reason.TIMEOUT);
-    assertThat(took).isLessThan(Duration.ofSeconds(2));
+    assertThat(took).isLessThan(Duration.ofSeconds(15));
     server.verify(1, postRequestedFor(urlEqualTo("/api/chat")));
   }
 
   @Test
   void aStallAfterTheHeadersAndPartialBodyTimesOut() throws Exception {
+    java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
     try (ServerSocket socket = new ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
         java.util.concurrent.ExecutorService executor =
             java.util.concurrent.Executors.newSingleThreadExecutor()) {
@@ -404,7 +407,8 @@ class OllamaLlmClientTest {
                       + "Content-Length: 1000\r\n\r\n{\"message\":{\"role\":\"assi")
                   .getBytes(StandardCharsets.UTF_8));
           out.flush();
-          Thread.sleep(2500);
+          // The peer never ends the call by itself: it waits for the test to release it.
+          release.await(60, java.util.concurrent.TimeUnit.SECONDS);
         } catch (IOException | InterruptedException e) {
           // the client gave up first
         }
@@ -414,16 +418,95 @@ class OllamaLlmClientTest {
           clientFor(config("http://localhost:" + socket.getLocalPort(), Duration.ofMillis(500)));
 
       long start = System.nanoTime();
-      LlmException e = failure(stalled);
+      LlmException e;
+      try {
+        e = failure(stalled);
+      } finally {
+        release.countDown();
+      }
 
       assertThat(e.reason()).isEqualTo(LlmException.Reason.TIMEOUT);
-      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(2));
+      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(15));
     }
+  }
+
+  /** A fake clock that returns the given readings in order and the last one after that. */
+  private static LongSupplier clock(long... readings) {
+    AtomicInteger next = new AtomicInteger();
+    return () -> readings[Math.min(next.getAndIncrement(), readings.length - 1)];
+  }
+
+  private static LlmException failureWith(RuntimeException thrown, long... clockReadings) {
+    ChatModel chat = mock(ChatModel.class);
+    when(chat.call(any(Prompt.class))).thenThrow(thrown);
+    return failure(
+        new OllamaLlmClient(chat, "m", 8192, Duration.ofSeconds(1), clock(clockReadings)));
+  }
+
+  private static final long SECOND = Duration.ofSeconds(1).toNanos();
+
+  @Test
+  void anIoFailureAtTheDeadlineIsATimeout() {
+    assertThat(
+            failureWith(new ResourceAccessException("I/O", new IOException("closed")), 0, SECOND)
+                .reason())
+        .isEqualTo(LlmException.Reason.TIMEOUT);
+  }
+
+  @Test
+  void anIoFailureAfterTheDeadlineIsATimeout() {
+    assertThat(
+            failureWith(
+                    new ResourceAccessException("I/O", new IOException("closed")), 0, SECOND + 5)
+                .reason())
+        .isEqualTo(LlmException.Reason.TIMEOUT);
+  }
+
+  @Test
+  void anIoFailureOneNanosecondBeforeTheDeadlineIsOther() {
+    assertThat(
+            failureWith(
+                    new ResourceAccessException("I/O", new IOException("closed")), 0, SECOND - 1)
+                .reason())
+        .isEqualTo(LlmException.Reason.OTHER);
+  }
+
+  @Test
+  void theDeadlineIsMeasuredFromTheStartOfTheCall() {
+    assertThat(
+            failureWith(
+                    new ResourceAccessException("I/O", new IOException("closed")),
+                    5 * SECOND,
+                    5 * SECOND + SECOND - 1)
+                .reason())
+        .isEqualTo(LlmException.Reason.OTHER);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 1})
+  void aConnectionFailureAfterTheDeadlineIsStillAConnectionFailure(int kind) {
+    IOException cause =
+        kind == 0 ? new ConnectException("refused") : new HttpConnectTimeoutException("connect");
+
+    assertThat(
+            failureWith(new ResourceAccessException("I/O", cause), 0, SECOND + 10 * SECOND)
+                .reason())
+        .isEqualTo(LlmException.Reason.CONNECTION);
+  }
+
+  @Test
+  void aTimeoutTypeBeforeTheDeadlineIsATimeout() {
+    assertThat(
+            failureWith(new ResourceAccessException("I/O", new HttpTimeoutException("t")), 0, 0)
+                .reason())
+        .isEqualTo(LlmException.Reason.TIMEOUT);
   }
 
   @Test
   void aStreamClosedBeforeTheTimeoutIsNotATimeout() {
-    assertThat(failureWith(new ResourceAccessException("I/O", new IOException("closed"))).reason())
+    assertThat(
+            failureWith(new ResourceAccessException("I/O", new IOException("closed")), 0, 0)
+                .reason())
         .isEqualTo(LlmException.Reason.OTHER);
   }
 

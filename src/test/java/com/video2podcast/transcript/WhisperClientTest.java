@@ -321,7 +321,7 @@ class WhisperClientTest {
   void answerTimeoutIsNotAConnectionError() {
     server.stubFor(
         post(urlEqualTo("/inference"))
-            .willReturn(aResponse().withStatus(200).withBody(OK).withFixedDelay(2000)));
+            .willReturn(aResponse().withStatus(200).withBody(OK).withFixedDelay(60_000)));
 
     WhisperException e =
         catchWhisper(
@@ -416,7 +416,7 @@ class WhisperClientTest {
   void probeReportsNoAnswerInTime() {
     server.stubFor(
         com.github.tomakehurst.wiremock.client.WireMock.get(urlEqualTo("/"))
-            .willReturn(aResponse().withFixedDelay(1500)));
+            .willReturn(aResponse().withFixedDelay(60_000)));
 
     ProbeResult result = client().probe(Duration.ofMillis(200));
 
